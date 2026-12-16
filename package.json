@@ -1,7 +1,8 @@
 {
   "name": "newzen-clone",
+  "productName": "NewZen Clone",
   "version": "1.0.0",
-  "description": "Tải toàn bộ file/thư mục của một project NewZenSite (trang Developer → Files) về máy và kéo lại thay đổi khi cần — giao diện web và dòng lệnh.",
+  "description": "Tải toàn bộ file/thư mục của một project NewZenSite (trang Developer → Files) về máy và kéo lại thay đổi khi cần — ứng dụng desktop, giao diện web và dòng lệnh.",
   "author": {
     "name": "Nhat12072002",
     "url": "https://github.com/Nhat12072002"
@@ -11,6 +12,7 @@
     "nuxt",
     "clone",
     "sync",
+    "electron",
     "cli"
   ],
   "homepage": "https://github.com/Nhat12072002/clone-web-newzen#readme",
@@ -22,11 +24,13 @@
     "url": "git+https://github.com/Nhat12072002/clone-web-newzen.git"
   },
   "type": "module",
+  "main": "desktop/main.mjs",
   "bin": {
     "newzen": "bin/newzen.mjs"
   },
   "files": [
     "bin",
+    "desktop",
     "src",
     "ui"
   ],
@@ -34,10 +38,16 @@
     "node": ">=18.17"
   },
   "scripts": {
+    "app": "electron .",
     "ui": "node bin/newzen.mjs ui",
     "newzen": "node bin/newzen.mjs",
-    "test": "node --test"
+    "test": "node --test",
+    "icons": "electron scripts/make-icons.mjs"
   },
   "private": true,
-  "license": "UNLICENSED"
+  "license": "UNLICENSED",
+  "devDependencies": {
+    "electron": "45.7.0",
+    "electron-builder": "26.18.0"
+  }
 }
