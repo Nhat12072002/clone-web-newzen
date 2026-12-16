@@ -14,7 +14,7 @@ import { parseProjectRef } from './url.mjs';
 import { makeFilter, planEntries } from './paths.mjs';
 import { readProject } from './sync.mjs';
 import { displayName, describeProject, fetchProject, connect, inspectFolder, runClone, runPull } from './service.mjs';
-import { log, c, clean, formatBytes, formatDuration } from './ui.mjs';
+import { log, c, clean, formatBytes, formatDuration, isDebug } from './ui.mjs';
 
 export { describeProject };
 
@@ -40,7 +40,8 @@ ${c.bold('Tuỳ chọn')}
   --exclude <glob>     Bỏ qua file khớp mẫu, vd --exclude public --exclude "*.mp4"
   -j, --concurrency N  Số file tải song song (mặc định 6, tối đa 16)
   -f, --force          clone: cho phép ghi vào thư mục đã có dữ liệu (phải ghi rõ thư mục)
-                       pull:  lấy bản web cho mọi xung đột; bản ở máy được sao lưu vào ${META_DIR}/backup/
+                       pull:  lấy bản web cho các xung đột chưa gộp, tải lại file đã xoá ở máy và
+                              xoá cả file đã sửa mà web đã xoá; bản ở máy được sao lưu vào ${META_DIR}/backup/
   --allow-mass-delete  pull: cho phép xoá hàng loạt khi web xoá quá nửa số file (hoặc trả về danh sách rỗng)
   -n, --dry-run        pull: chỉ báo sẽ thay đổi gì, không ghi file
   --no-git             clone: không tạo git repo và commit đầu tiên
@@ -61,6 +62,32 @@ ${c.bold('Ví dụ')}
   newzen clone 1234
   newzen clone https://apps.newzensite.com/organization-12/projects/1234/files D:\\sites\\my-site --exclude "public/**"
   newzen pull D:\\sites\\my-site --dry-run`;
+
+// The core's messages name no command (the UI shows them too); the command line adds its own.
+/** Ends the UNAUTHORIZED error of a saved login. */
+const LOGIN_HINT = 'Chạy lại: newzen login';
+/** Follows the mass-delete guard's warning (MASS_DELETE) and error (EMPTY_LISTING). */
+const MASS_DELETE_HINT = 'Chạy lại với --allow-mass-delete nếu đúng là web đã xoá chúng.';
+/** Ends an unreadable listing whose body --debug shows (`bodyLogged`), where no --debug hint follows it (the interactive mode). */
+const BAD_RESPONSE_HINT = 'Chạy lại với --debug để xem.';
+
+/** Ends an error of the separate login window (browser-login.mjs), by its code; '' for any other error. */
+function autoLoginHint(err) {
+  switch (err?.code) {
+    case 'NO_BROWSER':
+      return err.wanted ? 'Thử --browser edge, hoặc dùng: newzen login (không có --auto)' : 'Dùng: newzen login (không có --auto)';
+    case 'BROWSER_BUSY':
+      return 'Đóng nó rồi chạy lại, hoặc dùng: newzen login (không có --auto)';
+    case 'CDP_BLOCKED':
+      return 'Dùng: newzen login (không có --auto)';
+    case 'LOGIN_TIMEOUT':
+      return 'Chạy lại: newzen login --auto';
+    case 'NO_SESSION':
+      return 'Hoặc dùng: newzen login (không có --auto)';
+    default:
+      return '';
+  }
+}
 
 /** Calls /me with the token. Throws if the API rejects it; returns null if /me itself is unusable. */
 export async function verifyToken(token) {
@@ -215,7 +242,8 @@ export async function cmdLogin(opts) {
     try {
       session = await browserLogin({ browser: opts.browser, fresh: Boolean(opts.fresh), verify: verifyToken, appUrl: s.appUrl, profileDir: s.profileDir });
     } catch (err) {
-      throw new UsageError(`${err.message}\nThử: newzen login --auto --fresh, hoặc newzen login (lấy phiên từ trình duyệt đang dùng).`);
+      const hint = autoLoginHint(err);
+      throw new UsageError(`${hint ? `${err.message} ${hint}` : err.message}\nThử: newzen login --auto --fresh, hoặc newzen login (lấy phiên từ trình duyệt đang dùng).`);
     }
     token = session.token;
     me = await verifyToken(token);
@@ -251,14 +279,14 @@ export async function cmdLogout(opts) {
  * browser session when expired). With nothing usable and a terminal attached, starts the login.
  */
 async function makeApi(opts, { interactive = true } = {}) {
-  let session = await connect({ flagToken: opts.token });
+  let session = await connect({ flagToken: opts.token, loginHint: LOGIN_HINT });
   if (!session) {
     if (!interactive || !process.stdout.isTTY) {
       throw new UsageError('Chưa đăng nhập hoặc phiên đã hết hạn. Chạy: newzen login   (hoặc dùng --token / biến NEWZEN_TOKEN)');
     }
     log.info('Chưa đăng nhập.');
     await cmdLogin({});
-    session = await connect({});
+    session = await connect({ loginHint: LOGIN_HINT });
     if (!session) throw new UsageError('Đăng nhập chưa xong. Chạy: newzen login');
   }
   log.debug('token from', session.auth.source);
@@ -402,7 +430,7 @@ function report(result) {
   }
   if (warnings.length) {
     log.warn(`${warnings.length} cảnh báo:`);
-    printList(warnings);
+    printList(warnings.map((text) => (text === result.massDelete?.warning ? `${text} ${MASS_DELETE_HINT}` : text)));
   }
   if (failed.length) {
     log.error(`${failed.length} file lỗi:`);
@@ -503,6 +531,9 @@ async function pullProject({ api, dir, meta, opts, items = null }) {
       signal: stop.signal,
       items,
     });
+  } catch (err) {
+    if (err?.code === 'EMPTY_LISTING') err.message = `${err.message} ${MASS_DELETE_HINT}`;
+    throw err;
   } finally {
     stop.dispose();
   }
@@ -611,7 +642,9 @@ export async function cmdStart(opts) {
       } catch (err) {
         if (err?.code === 'UNAUTHORIZED' && (await relogin())) continue;
         if (err?.code === 'UNAUTHORIZED') throw err;
-        log.warn(`Không mở được project ${target.projectId}: ${err.message}`);
+        // The loop goes on, so the hint about --debug that ends a failed command is not printed here.
+        const hint = err?.bodyLogged && !isDebug() ? ` ${BAD_RESPONSE_HINT}` : '';
+        log.warn(`Không mở được project ${target.projectId}: ${err.message}${hint}`);
         continue;
       }
       const info = describeProject(project, target);
