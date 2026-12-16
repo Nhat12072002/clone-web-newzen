@@ -637,6 +637,10 @@ kbd {
   opacity: 0.35;
   cursor: not-allowed;
 }
+.icon-btn .spinner {
+  width: 15px;
+  height: 15px;
+}
 
 .spinner {
   width: 18px;
@@ -800,6 +804,10 @@ kbd {
 .gone-card p {
   margin: 0;
   color: var(--text-2);
+}
+/* Focused when it appears (so screen readers read it out), but it is no control: no focus ring. */
+.gone-card:focus-visible {
+  outline: 0;
 }
 .fatal-icon {
   display: inline-grid;
@@ -1514,6 +1522,10 @@ mark {
 .actions .spacer {
   flex: 1;
 }
+/* Wrapped onto a row of its own, the button after the spacer still sits at the right. */
+.actions .spacer + .btn {
+  margin-left: auto;
+}
 .actions-note {
   color: var(--text-3);
   font-size: 12.5px;
@@ -2208,6 +2220,13 @@ mark {
   border-color: rgba(34, 211, 238, 0.6);
   outline: 0;
 }
+/* Errors raised inside the dialog: a toast would sit under its backdrop. */
+.dialog-alert {
+  margin: 12px 18px;
+  padding: 10px 12px;
+  font-size: 13.5px;
+  animation: rise 0.25s var(--ease);
+}
 
 /* ---------- toasts & footer ---------- */
 
@@ -2254,6 +2273,54 @@ mark {
     opacity: 0;
     transform: translateY(12px) scale(0.98);
   }
+}
+
+/* A newer release (desktop app): a toast that stays until it is closed. */
+.toast-update {
+  gap: 12px;
+  padding: 14px 10px 14px 14px;
+  border-color: rgba(34, 211, 238, 0.3);
+  background: linear-gradient(180deg, rgba(34, 211, 238, 0.08), rgba(34, 211, 238, 0.02) 70%), rgba(12, 19, 34, 0.97);
+}
+.toast-update .icon {
+  margin-top: 0;
+}
+.update-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 11px;
+  background: rgba(34, 211, 238, 0.12);
+  color: var(--accent);
+}
+.update-body {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.update-title {
+  font: 650 14.5px/1.35 var(--font-display);
+  overflow-wrap: anywhere;
+}
+.update-sub {
+  color: var(--text-3);
+  font-size: 12.5px;
+}
+.update-actions {
+  display: flex;
+  margin-top: 10px;
+}
+.toast-update > .icon-btn {
+  width: 28px;
+  height: 28px;
+  margin-top: -5px;
+}
+.toast-update > .icon-btn .icon {
+  width: 16px;
+  height: 16px;
 }
 
 .footer {
