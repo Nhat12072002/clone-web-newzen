@@ -62,6 +62,33 @@ const SECURITY_HEADERS = {
   'Cross-Origin-Opener-Policy': 'same-origin',
 };
 const PREVIEW_TTL = 10 * 60_000;
+const BUSY = 'Đang có một lượt tải chạy. Chờ xong hoặc huỷ nó trước.';
+/** The answer to a start that a cancel (or the server closing) stopped before its job existed. */
+const START_CANCELLED = 'Đã huỷ trước khi bắt đầu tải.';
+// What the page tells the user to do. The core's messages name no command (the command line adds
+// its own): these name the buttons of the page instead.
+/** For a job the expired login stopped: the page's button that runs it again, “Xem trước lại” for a preview (dry run). */
+const loginExpired = (dryRun) => `Phiên đăng nhập đã hết hạn. Kết nối lại tài khoản rồi bấm “${dryRun ? 'Xem trước lại' : 'Tải tiếp'}”.`;
+/** Follows the mass-delete guard's warning (MASS_DELETE) and error (EMPTY_LISTING). */
+const MASS_DELETE_ADVICE = 'Nếu đúng là web đã xoá chúng: bấm “Xem project”, mở “Tuỳ chọn nâng cao”, đánh dấu “Cho phép xoá hàng loạt…”, rồi bấm “Cập nhật”.';
+/** The page's other way to sign in, offered where the separate login window cannot be used. */
+const OTHER_LOGIN = 'dùng cách “Từ trình duyệt đang dùng” (bấm “Mở trang phiên & tự nhận”)';
+/** Follows an error of the separate login window (the codes of browser-login.mjs); '' for any other error. */
+function autoLoginAdvice(err) {
+  switch (err?.code) {
+    case 'NO_BROWSER':
+    case 'CDP_BLOCKED':
+      return `Hãy ${OTHER_LOGIN}.`;
+    case 'BROWSER_BUSY':
+      return `Đóng cửa sổ đó rồi bấm “Mở cửa sổ đăng nhập” lần nữa, hoặc ${OTHER_LOGIN}.`;
+    case 'LOGIN_TIMEOUT':
+      return 'Bấm “Mở cửa sổ đăng nhập” để thử lại.';
+    case 'NO_SESSION':
+      return `Bấm “Mở cửa sổ đăng nhập” để thử lại, hoặc ${OTHER_LOGIN}.`;
+    default:
+      return '';
+  }
+}
 const IDLE_SHUTDOWN_MS = 20_000;
 // A UI started in the background closes itself if no window ever connects to it.
 const FIRST_CONNECT_MS = 120_000;
@@ -75,6 +102,14 @@ const idleWait = (ms) =>
   new Promise((resolve) => {
     setTimeout(resolve, ms).unref?.();
   });
+
+/**
+ * For async work nobody waits on (started by a timer, an event or a catch block): its failure is
+ * logged with --debug instead of becoming an unhandled rejection, which would end `newzen ui`.
+ */
+const detach = (what, promise) => {
+  promise.catch((err) => log.debug(`${what}:`, err?.stack || err));
+};
 
 class HttpError extends Error {
   constructor(status, message, code = null) {
@@ -160,6 +195,13 @@ function folderView(found) {
   return view;
 }
 
+/** The text a failed job shows: the page's own advice where the core's error would name a command. */
+function jobError(err, dryRun = false) {
+  if (err?.code === 'UNAUTHORIZED') return loginExpired(dryRun);
+  const message = clean(err?.message || String(err));
+  return err?.code === 'EMPTY_LISTING' ? `${message} ${MASS_DELETE_ADVICE}` : message;
+}
+
 function summarizeResult(result) {
   if (!result) return null;
   const cap = (list) => list.slice(0, MAX_LIST);
@@ -188,7 +230,7 @@ function summarizeResult(result) {
       backedUp: cap(result.backedUp),
       failed: cap(result.failed),
       skipped: cap(result.skipped),
-      warnings: cap(result.warnings),
+      warnings: cap(result.warnings.map((text) => (text === result.massDelete?.warning ? `${text} ${MASS_DELETE_ADVICE}` : text))),
     },
   };
 }
@@ -326,14 +368,32 @@ export function createUiServer({
   const broadcast = (event, data) => {
     for (const res of clients) send(res, event, data);
   };
+  /**
+   * Sends the state to the open windows. Never rejects, so timers and watchers may call it without
+   * waiting: a state that cannot be built (an unreadable auth.json) is not a failure of the login or
+   * job that changed it, and the page learns why from its own GET /api/state.
+   */
   const pushState = async () => {
-    if (clients.size) broadcast('state', await buildState());
+    if (!clients.size) return;
+    try {
+      broadcast('state', await buildState());
+    } catch (err) {
+      log.debug('state push:', err?.stack || err);
+    }
   };
 
   // ---------- auth ----------
   let authCache = null;
+  // Counts the times the login changed (login, logout, a token the API refused). A check that was
+  // still waiting on the API when it changed holds the old login's answer, which is never kept.
+  let authGen = 0;
+  const resetAuth = () => {
+    authCache = null;
+    authGen += 1;
+  };
   async function authInfo(fresh = false) {
     if (!fresh && authCache && Date.now() - authCache.at < 60_000) return authCache.value;
+    const gen = authGen;
     const session = await connect({ flagToken });
     let value;
     if (!session) value = { loggedIn: false };
@@ -350,6 +410,8 @@ export function createUiServer({
             : { loggedIn: true, name: null, initials: '?', expiresAt, source, warning: `Chưa kiểm tra được tài khoản: ${err.message}` };
       }
     }
+    // The login changed while this check ran: its answer may be the old login's, so check again.
+    if (gen !== authGen) return authInfo(fresh);
     authCache = { at: Date.now(), value };
     return value;
   }
@@ -381,7 +443,7 @@ export function createUiServer({
 
   async function finishLogin(token, me, record) {
     await saveAuth({ ...record, token, user: me ? { name: displayName(me) || null } : (record.user ?? null) }, settings().authFile);
-    authCache = null;
+    resetAuth();
     resetLogin();
     broadcast('toast', { kind: 'ok', text: `Đăng nhập thành công${me && displayName(me) ? ` — ${displayName(me)}` : ''}` });
     await pushState();
@@ -401,7 +463,12 @@ export function createUiServer({
       if (busy || login.token !== ticket) return;
       busy = true;
       try {
-        const text = await readClip();
+        let text = null;
+        try {
+          text = await readClip();
+        } catch {
+          // A clipboard that cannot be read right now counts as empty: the next tick tries again.
+        }
         if (text == null || text === last) return;
         last = text;
         const token = extractToken(text, { strict: true });
@@ -418,7 +485,8 @@ export function createUiServer({
         busy = false;
       }
     };
-    const interval = setInterval(tick, 1500);
+    const watch = () => detach('clipboard login', tick());
+    const interval = setInterval(watch, 1500);
     const deadline = setTimeout(() => {
       if (login.token !== ticket) return;
       resetLogin();
@@ -429,7 +497,7 @@ export function createUiServer({
       clearInterval(interval);
       clearTimeout(deadline);
     };
-    tick();
+    watch();
   }
 
   function startAutoLogin({ fresh = false, browser = null } = {}) {
@@ -439,7 +507,7 @@ export function createUiServer({
     login.startedAt = Date.now();
     login.message = 'Đang mở cửa sổ đăng nhập riêng...';
     const s = settings();
-    browserLogin({
+    const done = browserLogin({
       browser,
       fresh,
       appUrl: s.appUrl,
@@ -464,9 +532,11 @@ export function createUiServer({
       .catch(async (err) => {
         if (login.token !== ticket) return;
         resetLogin();
-        login.error = clean(stripAnsi(err.message));
+        const advice = autoLoginAdvice(err);
+        login.error = clean(stripAnsi(`${err?.message || String(err)}${advice ? ` ${advice}` : ''}`));
         await pushState();
       });
+    detach('browser login', done);
   }
 
   // ---------- jobs ----------
@@ -502,14 +572,47 @@ export function createUiServer({
     }, 120);
   };
 
+  // Between its check for a running job and the moment the job exists, a start waits on the login
+  // (which may be renewed over the network) and on the folder or the listing. It takes the slot
+  // before the first wait, so a second start in that time is refused instead of running a second job.
+  // The slot holds the start's AbortController, which becomes the job's: a cancel or close() in that
+  // time stops the start as it would stop the job, and the server counts as busy meanwhile.
+  let starting = null;
+
   async function startJob(body) {
-    if (job?.status === 'running') throw new HttpError(409, 'Đang có một lượt tải chạy. Chờ xong hoặc huỷ nó trước.');
+    if (starting || job?.status === 'running') throw new HttpError(409, BUSY);
+    const controller = new AbortController();
+    starting = controller;
+    // A start that comes in while the server is closing never gets as far as a job.
+    if (closing) controller.abort();
+    try {
+      return await launchJob(body, controller);
+    } catch (err) {
+      // Stopped while it waited: whatever that wait ended with, the start was cancelled.
+      if (controller.signal.aborted) throw new HttpError(409, START_CANCELLED, 'CANCELLED');
+      throw err;
+    } finally {
+      // From here a running job holds the slot by its status; a start that failed has left it free.
+      starting = null;
+      // A window closed during the start found the server busy: the idle check runs again now.
+      scheduleIdleCheck();
+    }
+  }
+
+  async function launchJob(body, controller) {
+    const { signal } = controller;
+    // Every wait below may end after a cancel or close(): from there the start goes no further.
+    const goOn = () => {
+      if (signal.aborted) throw new HttpError(409, START_CANCELLED, 'CANCELLED');
+    };
+    goOn();
     const action = body.action === 'pull' ? 'pull' : body.action === 'clone' ? 'clone' : null;
     if (!action) throw new HttpError(400, 'Thiếu thao tác (clone hoặc pull).');
     const dir = typeof body.dir === 'string' && body.dir.trim() ? path.resolve(body.dir.trim()) : null;
     if (!dir || !path.isAbsolute(body.dir.trim())) throw new HttpError(400, 'Hãy chọn thư mục lưu (đường dẫn đầy đủ).');
     const concurrency = Math.min(16, Math.max(1, Number.parseInt(body.concurrency, 10) || 6));
     const api = await requireApi();
+    goOn();
 
     let meta = null;
     let target = null;
@@ -520,30 +623,41 @@ export function createUiServer({
       target = { projectId: Number(body.projectId), orgId: body.orgId ? Number(body.orgId) : null, url: null };
       if (!Number.isInteger(target.projectId) || target.projectId <= 0) throw new HttpError(400, 'ID project không hợp lệ.');
       const where = await inspectFolder(dir, target.projectId);
+      goOn();
       if (where.state === 'clone') throw new HttpError(409, 'Thư mục này đã là bản clone của project — hãy dùng "Cập nhật".');
       if (!['new', 'empty'].includes(where.state)) throw new HttpError(409, 'Thư mục này đã có dữ liệu. Chọn một thư mục mới hoặc thư mục trống.');
       let cached = previews.get(target.projectId);
       if (!cached || Date.now() - cached.at >= PREVIEW_TTL) {
         const fetched = await fetchProject(api, target.projectId);
-        const listed = await api.listFiles(target.projectId);
+        goOn();
+        const listed = await api.listFiles(target.projectId, { signal });
+        goOn();
         cached = { at: Date.now(), project: fetched, items: listed, summary: summarizeListing(listed) };
         previews.set(target.projectId, cached);
       }
       project = cached.project;
       items = cached.items;
       if (Array.isArray(body.selection)) {
-        include = selectionToInclude(cached.summary.top, body.selection.map(String));
-        if (cached.summary.top.length && !body.selection.length) throw new HttpError(400, 'Chưa chọn thư mục nào để tải.');
+        const { top } = cached.summary;
+        const chosen = body.selection.map(String);
+        if (top.length && !chosen.length) throw new HttpError(400, 'Chưa chọn thư mục nào để tải.');
+        // The entries were picked from an earlier preview, and the web may have renamed or deleted
+        // them since. The ones still there are used; with none left, nothing would narrow the clone
+        // down and it would download the whole project.
+        if (chosen.length && !top.some((entry) => chosen.includes(entry.name))) {
+          throw new HttpError(409, 'Các mục bạn chọn không còn trên web. Bấm “Xem project” để tải lại danh sách.');
+        }
+        include = selectionToInclude(top, chosen);
       }
     } else {
       meta = await readProject(dir).catch(() => null);
+      goOn();
       if (!meta?.projectId) throw new HttpError(400, 'Thư mục này không phải bản clone của project nào.');
       if (body.projectId && Number(body.projectId) !== Number(meta.projectId)) throw new HttpError(409, 'Thư mục này là bản clone của một project khác.');
-      const cached = previews.get(Number(meta.projectId));
-      if (cached && Date.now() - cached.at < PREVIEW_TTL) items = cached.items;
+      // A pull always lists the project again (items stays null): a listing kept from a preview or
+      // a clone would miss the files added or deleted on the web since.
     }
 
-    const controller = new AbortController();
     const info = project ? describeProject(project, target) : null;
     job = {
       id: randomBytes(6).toString('hex'),
@@ -603,14 +717,14 @@ export function createUiServer({
         current.git = outcome.git ?? null;
         if (outcome.result.unauthorized) {
           current.status = 'failed';
-          current.error = 'Phiên đăng nhập đã hết hạn giữa chừng. Đăng nhập lại rồi bấm "Cập nhật" để tải tiếp.';
-          authCache = null;
+          current.error = loginExpired(current.dryRun);
+          resetAuth();
         } else if (outcome.result.aborted) current.status = 'cancelled';
         else current.status = 'done';
       } catch (err) {
         current.status = controller.signal.aborted ? 'cancelled' : 'failed';
-        current.error = clean(err?.message || String(err));
-        if (err?.code === 'UNAUTHORIZED') authCache = null;
+        current.error = jobError(err, current.dryRun);
+        if (err?.code === 'UNAUTHORIZED') resetAuth();
       } finally {
         current.endedAt = Date.now();
         clearTimeout(jobTimer);
@@ -620,6 +734,7 @@ export function createUiServer({
         scheduleIdleCheck();
       }
     })();
+    detach('job', jobRun);
     broadcast('job', jobView());
     return jobView();
   }
@@ -671,7 +786,7 @@ export function createUiServer({
     'POST /api/logout': async () => {
       resetLogin();
       await clearAuth(settings().authFile);
-      authCache = null;
+      resetAuth();
       await pushState();
       return { ok: true };
     },
@@ -719,6 +834,8 @@ export function createUiServer({
     },
     'POST /api/jobs': async (body) => startJob(body),
     'POST /api/jobs/cancel': async () => {
+      // A start still on its way to the job is stopped too: it answers with CANCELLED.
+      starting?.abort();
       if (job?.status === 'running') job.controller.abort();
       return { ok: true };
     },
@@ -817,10 +934,10 @@ export function createUiServer({
       clients.delete(res);
       scheduleIdleCheck();
     });
-    buildState().then((state) => send(res, 'state', state), () => {});
+    detach('first state', buildState().then((state) => send(res, 'state', state)));
   }
 
-  const server = http.createServer(async (req, res) => {
+  async function handleRequest(req, res) {
     let url;
     try {
       url = new URL(req.url ?? '/', `http://127.0.0.1:${port}`);
@@ -859,7 +976,7 @@ export function createUiServer({
       if (err instanceof HttpError) reply(res, err.status, { error: err.message, code: err.code });
       else if (err instanceof UsageError) reply(res, 400, { error: err.message });
       else if (err instanceof ApiError && err.code === 'UNAUTHORIZED') {
-        authCache = null;
+        resetAuth();
         reply(res, 401, { error: 'Phiên đăng nhập đã hết hạn. Đăng nhập lại.', code: 'LOGIN' });
       } else if (err instanceof ApiError) {
         const status = err.code === 'NOT_FOUND' ? 404 : err.code === 'FORBIDDEN' ? 403 : 502;
@@ -869,20 +986,28 @@ export function createUiServer({
         reply(res, 500, { error: clean(err?.message || String(err)) });
       }
     }
-  });
+  }
+
+  // The http module does not wait on its handler, so each request runs detached.
+  const server = http.createServer((req, res) => detach('request', handleRequest(req, res)));
   server.keepAliveTimeout = 5000;
+
+  /** A download or update runs, or is on its way to running (see startJob). */
+  const isBusy = () => Boolean(starting) || job?.status === 'running';
 
   function scheduleIdleCheck() {
     clearTimeout(idleTimer);
     if (closing || !everConnected || !idleShutdownMs) return;
     idleTimer = setTimeout(() => {
-      if (!clients.size && job?.status !== 'running' && login.mode !== 'auto') close('không còn cửa sổ giao diện nào mở');
+      if (!clients.size && !isBusy() && login.mode !== 'auto') close('không còn cửa sổ giao diện nào mở');
     }, idleShutdownMs);
   }
 
   /**
    * Stops the server. A running download is cancelled first, and given a few seconds to record
-   * what it already wrote, so the next "Cập nhật" picks up where it stopped. Resolves like `closed`.
+   * what it already wrote, so the next "Cập nhật" picks up where it stopped. A start that has not
+   * made its job yet is cancelled too and never makes it (it writes nothing before that).
+   * Resolves like `closed`.
    */
   function close(reason = '') {
     if (closing) return closed;
@@ -890,6 +1015,7 @@ export function createUiServer({
     clearTimeout(idleTimer);
     clearTimeout(firstConnectTimer);
     resetLogin();
+    starting?.abort();
     const running = job?.status === 'running' ? jobRun : null;
     if (running) job.controller.abort();
     Promise.race([running ?? Promise.resolve(), idleWait(running ? SETTLE_MS : 0)])
@@ -910,9 +1036,9 @@ export function createUiServer({
     get port() {
       return port;
     },
-    /** True while a download or update is running. */
+    /** True while a download or update is running, or starting (closing now would stop it). */
     get busy() {
-      return job?.status === 'running';
+      return isBusy();
     },
     listen(wanted = 0, host = '127.0.0.1') {
       return new Promise((resolve, reject) => {

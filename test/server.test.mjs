@@ -10,20 +10,34 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createUiServer } from '../src/server.mjs';
+import { browserCandidates } from '../src/browser-login.mjs';
 import { VERSION } from '../src/config.mjs';
+import { log } from '../src/ui.mjs';
 import { saveAuth } from '../src/auth.mjs';
 import { hasGit } from '../src/git.mjs';
 import { fingerprint } from '../src/sync.mjs';
+import { selectionToInclude, summarizeListing } from '../src/service.mjs';
 import { createApi, jsonSpec, errorEnvelope } from './helpers/mock-api.mjs';
+import { browserlessEnv, setEnvFor } from './helpers/browsers.mjs';
 import { PROJECT_ROOT, makeJwt, makePng, rmrf, setupClone } from './helpers/util.mjs';
 
 const ME = '/api/v1/web_portal/user/site/me';
 const VIEW = '/api/v1/web_portal/project/site/view';
 const LIST = '/api/v1/web_portal/project/project-path';
 const READ = '/api/v1/web_portal/project/project-path/read-file';
+const SESSION = '/api/auth/session';
 
 const FAR_EXP = Date.UTC(2099, 0, 1) / 1000;
+const PAST_EXP = Date.UTC(2020, 0, 1) / 1000;
 const FAR_ISO = '2099-01-01T00:00:00.000Z';
+/** The saved browser session an expired saved login is renewed from (the mock answers any session-token cookie). */
+const BROWSER_COOKIES = [{ name: '__Secure-next-auth.session-token', value: 'browser-cookie' }];
+/** The page's own wording (src/server.mjs), where the core's messages name no command. */
+const BUSY = 'Đang có một lượt tải chạy. Chờ xong hoặc huỷ nó trước.';
+const LOGIN_EXPIRED = 'Phiên đăng nhập đã hết hạn. Kết nối lại tài khoản rồi bấm “Tải tiếp”.';
+/** The same for a preview (dry run), which the page offers again under “Xem trước lại”. */
+const LOGIN_EXPIRED_DRY_RUN = 'Phiên đăng nhập đã hết hạn. Kết nối lại tài khoản rồi bấm “Xem trước lại”.';
+const MASS_DELETE_ADVICE = 'Nếu đúng là web đã xoá chúng: bấm “Xem project”, mở “Tuỳ chọn nâng cao”, đánh dấu “Cho phép xoá hàng loạt…”, rồi bấm “Cập nhật”.';
 /** What displayName() makes of the mock's /me answer below. */
 const ACCOUNT = 'Minh Nguyen (minh)';
 const GIT = hasGit();
@@ -130,7 +144,12 @@ async function within(promise, ms, what) {
   }
 }
 
-async function waitFor(check, { timeoutMs = 5000, what = 'a condition' } = {}) {
+/**
+ * Polls `check` until it returns something truthy. The deadline only ends a test that would hang:
+ * a passing run never reaches it, so it is generous, for CI runners that are slow and run the test
+ * files side by side (a clone that commits to git took more than 5 s there).
+ */
+async function waitFor(check, { timeoutMs = 20_000, what = 'a condition' } = {}) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     const value = await check();
@@ -159,16 +178,16 @@ async function runJob(ctx, body) {
 }
 
 /**
- * Holds the mock's read-file answers until release(), so a download stays running for as long as
- * a test needs it to. Requests still held when the mock closes go away with it.
+ * Holds the mock's answers to `pathname` (the requests `match` picks) until release(), so a request
+ * stays open for as long as a test needs it to. Requests still held when the mock closes go away with it.
  */
-function holdReads(mock) {
+function holdRequests(mock, pathname, match = () => true) {
   const held = [];
   let open = false;
   const [answer] = mock.server.listeners('request');
   mock.server.removeAllListeners('request');
   mock.server.on('request', (req, res) => {
-    if (!open && new URL(req.url, mock.origin).pathname === READ) held.push(() => answer(req, res));
+    if (!open && new URL(req.url, mock.origin).pathname === pathname && match(req)) held.push(() => answer(req, res));
     else answer(req, res);
   });
   return {
@@ -182,7 +201,56 @@ function holdReads(mock) {
   };
 }
 
-/** Opens /api/events. next() resolves with the next named event as { event, data }. */
+/** Holds the mock's read-file answers until release(), so a download stays running for as long as a test needs it to. */
+function holdReads(mock) {
+  return holdRequests(mock, READ);
+}
+
+/** The unhandled promise rejections that happen while the test runs: each one would end `newzen ui`. */
+function trackUnhandledRejections(t) {
+  const seen = [];
+  const onRejection = (reason) => seen.push(reason);
+  process.on('unhandledRejection', onRejection);
+  t.after(() => process.off('unhandledRejection', onRejection));
+  return seen;
+}
+
+/** Makes the saved login unreadable: from then on no state can be built (GET /api/state answers 500). */
+const damageAuthFile = (file) => fs.writeFileSync(file, '{ "token": ');
+
+/** Counts, for the rest of the test, the state pushes that fail: the server logs each one at debug level. */
+function countFailedPushes(t) {
+  const failed = { count: 0 };
+  const { debug } = log;
+  log.debug = (...args) => {
+    if (args[0] === 'state push:') failed.count += 1;
+    debug(...args);
+  };
+  t.after(() => {
+    log.debug = debug;
+  });
+  return failed;
+}
+
+/**
+ * Two POST /api/jobs with `first` held by `gate` (on its way to creating the job) when `second` is
+ * sent. Resolves with both answers once the second is answered or is held as well, and the gate opens.
+ */
+async function startTwice(ctx, gate, first, second) {
+  const one = ctx.post('/api/jobs', first);
+  await waitFor(() => gate.count >= 1, { what: 'the first start to be held' });
+  let answered = false;
+  const two = ctx.post('/api/jobs', second).finally(() => (answered = true));
+  // Refused at once; a start that got past the check would be held on the same request.
+  await waitFor(() => answered || gate.count >= 2, { what: 'the second start to be answered' });
+  gate.release();
+  return Promise.all([one, two]);
+}
+
+/**
+ * Opens /api/events. next() resolves with the next named event as { event, data }; like waitFor's,
+ * its deadline only ends a test that would hang.
+ */
 async function openEvents(port, key) {
   const controller = new AbortController();
   const res = await fetch(`http://127.0.0.1:${port}/api/events`, { headers: { 'x-newzen-key': key }, signal: controller.signal });
@@ -193,7 +261,7 @@ async function openEvents(port, key) {
     res,
     retry: null,
     close: () => controller.abort(),
-    async next(timeoutMs = 4000) {
+    async next(timeoutMs = 15_000) {
       const deadline = Date.now() + timeoutMs;
       for (;;) {
         const end = buffer.indexOf('\n\n');
@@ -217,6 +285,38 @@ async function openEvents(port, key) {
     },
   };
   return stream;
+}
+
+/**
+ * Runs `attempt(limitMs)` with each time limit of the server under test in turn, until it returns
+ * true. It returns false when a step it had to take before the limit ran out came later than that:
+ * that proves nothing either way, and a busy machine can be that slow. The first limit keeps a
+ * passing run fast; the longer ones keep a slow machine from failing the test.
+ */
+async function withLimits(limits, attempt) {
+  for (const limitMs of limits) {
+    if (await attempt(limitMs)) return;
+  }
+  assert.fail(`every try came too late to tell, the last one with ${limits[limits.length - 1]} ms`);
+}
+
+/**
+ * Opens a window (the event stream) and reads its first event, for a test that needs the window
+ * open before `limitMs` has passed since `since`. Resolves with { events, first }, or with null when
+ * that came too late to tell (the window is closed again then).
+ */
+async function connectBefore(port, key, since, limitMs) {
+  const late = () => Date.now() - since >= limitMs;
+  let events = null;
+  try {
+    events = await openEvents(port, key);
+    const first = await events.next();
+    if (!late()) return { events, first };
+  } catch (err) {
+    if (!late()) throw err;
+  }
+  events?.close();
+  return null;
 }
 
 /**
@@ -514,6 +614,40 @@ test('state: a token the API rejects reads as expired; an unreadable account che
   assert.match(auth.warning, /Chưa kiểm tra được tài khoản/);
 });
 
+test('state: a logout while the account check waits on the API is not undone when that check ends', async (t) => {
+  const ctx = await setup(t, { token: null });
+  const authFile = path.join(ctx.home, 'auth.json');
+  await saveAuth({ method: 'paste', token: makeJwt({ sub: '7', exp: FAR_EXP }), cookies: [] }, authFile);
+  const gate = holdRequests(ctx.mock, ME);
+  const during = ctx.state(); // its account check now waits on /me
+  await waitFor(() => gate.count >= 1, { what: 'the account check to wait on /me' });
+
+  assert.deepEqual((await ctx.post('/api/logout')).json, { ok: true });
+  assert.equal(fs.existsSync(authFile), false);
+  gate.release(); // /me answers only now, for the login that is gone
+  assert.deepEqual((await during).auth, { loggedIn: false }, 'the check that ran into the logout checks again');
+  assert.deepEqual((await ctx.state()).auth, { loggedIn: false }, 'the old answer was not cached');
+  assert.equal(ctx.mock.requestsFor(ME).length, 1, 'with no login left, the API is not asked again');
+});
+
+test('state: a new login while the account check waits on the API shows the new account, not the old one', async (t) => {
+  const ctx = await setup(t, { token: null });
+  const oldToken = makeJwt({ sub: 'old', exp: FAR_EXP });
+  const newToken = makeJwt({ sub: 'new', exp: FAR_EXP });
+  await saveAuth({ method: 'paste', token: oldToken, cookies: [] }, path.join(ctx.home, 'auth.json'));
+  // /me tells the two accounts apart by the token it is asked with.
+  ctx.mock.route(ME, ({ req }) => jsonSpec({ status: true, data: { username: req.headers.authorization === `Bearer ${newToken}` ? 'new' : 'old' } }));
+  const gate = holdRequests(ctx.mock, ME, (req) => req.headers.authorization === `Bearer ${oldToken}`);
+  const during = ctx.state(); // its account check now waits on /me with the old token
+  await waitFor(() => gate.count >= 1, { what: 'the account check to wait on /me' });
+
+  const pasted = await ctx.post('/api/login/paste', { text: sessionText(newToken) });
+  assert.equal(pasted.status, 200, pasted.text);
+  gate.release(); // /me answers only now, for the old login
+  assert.equal((await during).auth.name, 'new', 'the check that ran into the new login checks again');
+  assert.equal((await ctx.state()).auth.name, 'new', 'the old answer was not cached');
+});
+
 // ---------- preview & folders ----------
 
 test('preview: a dashboard URL resolves to project details, a listing summary and a suggested folder', async (t) => {
@@ -584,6 +718,11 @@ test('preview: needs a login, rejects a reference without a project, and maps AP
   res = await ctx.post('/api/preview', { ref: '5' });
   assert.equal(res.status, 404);
   assert.equal(res.json.code, 'NOT_FOUND');
+  // A listing in a shape the tool does not know: the page shows the message, which names no option.
+  ctx.config.listing = () => jsonSpec({ status: true, data: { files: 'somewhere else' } });
+  res = await ctx.post('/api/preview', { ref: '5' });
+  assert.equal(res.status, 502);
+  assert.deepEqual(res.json, { error: 'Không đọc được danh sách file (phản hồi có định dạng lạ).', code: 'BAD_RESPONSE' });
   delete ctx.config.listing;
   Object.assign(ctx.config, { requireAuth: true, token: 'someone-else' });
   res = await ctx.post('/api/preview', { ref: '5' });
@@ -779,23 +918,51 @@ test('jobs: a pull brings a web change into the clone; dryRun only reports it', 
   assert.equal(fs.readFileSync(path.join(dir, 'index.html'), 'utf8'), '<h1>Changed on the web</h1>');
 });
 
-test(
-  'jobs: a pull right after a clone also picks up a file added on the web',
-  { todo: 'possible bug: a pull reuses the listing the clone/preview cached for 10 minutes, so files added on the web since are missed' },
-  async (t) => {
-    const ctx = await setup(t);
-    const dir = path.join(ctx.scratch(), 'site');
-    const cloned = await runJob(ctx, { action: 'clone', projectId: 5, dir, git: false });
-    assert.equal(cloned.status, 'done', cloned.error);
-    ctx.config.items.push({ path: 'about.html' });
-    ctx.config.content['about.html'] = '<h1>About</h1>';
+test('jobs: a pull right after a clone also picks up a file added on the web', async (t) => {
+  const ctx = await setup(t);
+  const dir = path.join(ctx.scratch(), 'site');
+  const cloned = await runJob(ctx, { action: 'clone', projectId: 5, dir, git: false });
+  assert.equal(cloned.status, 'done', cloned.error);
+  ctx.config.items.push({ path: 'about.html' });
+  ctx.config.content['about.html'] = '<h1>About</h1>';
 
-    const pulled = await runJob(ctx, { action: 'pull', dir, commit: false });
-    assert.equal(pulled.status, 'done', pulled.error);
-    assert.deepEqual(pulled.result.lists.added, ['about.html']);
-    assert.equal(fs.readFileSync(path.join(dir, 'about.html'), 'utf8'), '<h1>About</h1>');
-  },
-);
+  const pulled = await runJob(ctx, { action: 'pull', dir, commit: false });
+  assert.equal(pulled.status, 'done', pulled.error);
+  assert.deepEqual(pulled.result.lists.added, ['about.html']);
+  assert.equal(pulled.result.counts.unchanged, 3);
+  assert.equal(fs.readFileSync(path.join(dir, 'about.html'), 'utf8'), '<h1>About</h1>');
+});
+
+test('jobs: after a preview, both the dry run and the pull that follows it list the project again', async (t) => {
+  const ctx = await setup(t);
+  const dir = path.join(ctx.scratch(), 'site');
+  assert.equal((await runJob(ctx, { action: 'clone', projectId: 5, dir, git: false })).status, 'done');
+  const preview = await ctx.post('/api/preview', { ref: '5' });
+  assert.equal(preview.status, 200, preview.text);
+  assert.equal(preview.json.folder.state, 'clone');
+  // Changed on the web after the preview: a page added, the stylesheet deleted.
+  ctx.config.items = ctx.config.items.filter((item) => item.path !== 'css/site.css').concat({ path: 'about.html' });
+  ctx.config.content['about.html'] = '<h1>About</h1>';
+  const listings = () => ctx.mock.requestsFor(LIST).length;
+  const before = listings();
+
+  const dry = await runJob(ctx, { action: 'pull', dir, projectId: 5, dryRun: true, commit: false });
+  assert.equal(dry.status, 'done', dry.error);
+  assert.deepEqual(dry.result.lists.added, ['about.html']);
+  assert.deepEqual(dry.result.lists.deleted, ['css/site.css']);
+  assert.ok(listings() > before, 'the dry run asked for the listing');
+  assert.equal(fs.existsSync(path.join(dir, 'about.html')), false, 'a dry run writes nothing');
+  assert.equal(fs.existsSync(path.join(dir, 'css', 'site.css')), true, 'a dry run deletes nothing');
+
+  const afterDry = listings();
+  const pulled = await runJob(ctx, { action: 'pull', dir, projectId: 5, commit: false });
+  assert.equal(pulled.status, 'done', pulled.error);
+  assert.deepEqual(pulled.result.lists.added, ['about.html']);
+  assert.deepEqual(pulled.result.lists.deleted, ['css/site.css']);
+  assert.ok(listings() > afterDry, 'the pull asked for the listing too');
+  assert.equal(fs.readFileSync(path.join(dir, 'about.html'), 'utf8'), '<h1>About</h1>');
+  assert.equal(fs.existsSync(path.join(dir, 'css', 'site.css')), false);
+});
 
 test('jobs: a clone with a selection downloads only the chosen top-level entries', async (t) => {
   const ctx = await setup(t);
@@ -810,7 +977,41 @@ test('jobs: a clone with a selection downloads only the chosen top-level entries
   assert.deepEqual(sorted(job.result.lists.added), ['css/site.css', 'index.html']);
   assert.equal(fs.existsSync(path.join(dir, 'img')), false);
   assert.equal(fs.existsSync(path.join(dir, 'empty')), false);
-  assert.deepEqual(readJson(path.join(dir, '.newzen', 'project.json')).filters, { include: ['/css', '/index.html'], exclude: [] });
+  // Saved for later pulls: one pattern per chosen entry, in the form selectionToInclude() gives them.
+  const { filters } = readJson(path.join(dir, '.newzen', 'project.json'));
+  assert.deepEqual(filters, { include: selectionToInclude(summarizeListing(ctx.config.items).top, ['index.html', 'css']), exclude: [] });
+  assert.equal(filters.include.length, 2);
+});
+
+test('jobs: a clone whose chosen entries are all gone from the web is refused (409), not widened to the whole project', async (t) => {
+  const ctx = await setup(t);
+  const dir = path.join(ctx.scratch(), 'site');
+  const preview = await ctx.post('/api/preview', { ref: '5' });
+  assert.equal(preview.status, 200, preview.text);
+  assert.deepEqual(preview.json.summary.top.map((entry) => entry.name), ['css', 'empty', 'img', 'index.html']);
+  const gone = await ctx.post('/api/jobs', { action: 'clone', projectId: 5, dir, git: false, selection: ['nowhere'] });
+  assert.equal(gone.status, 409, gone.text);
+  assert.equal(gone.json.error, 'Các mục bạn chọn không còn trên web. Bấm “Xem project” để tải lại danh sách.');
+
+  // The web renames css/ to styles/ after the preview, and the listing is fetched again: here by a
+  // server with no preview kept, as when the kept one is older than 10 minutes.
+  ctx.config.items = ctx.config.items.map((item) => (item.path === 'css/site.css' ? { path: 'styles/site.css' } : item));
+  ctx.config.content['styles/site.css'] = 'body{color:red}';
+  const later = await ctx.start();
+  const renamed = await later.post('/api/jobs', { action: 'clone', projectId: 5, dir, git: false, selection: ['css'] });
+  assert.equal(renamed.status, 409, renamed.text);
+  assert.match(renamed.json.error, /không còn trên web/);
+  assert.equal(fs.existsSync(dir), false, 'nothing was written');
+  assert.equal(ctx.mock.requestsFor(READ).length, 0, 'nothing was downloaded');
+  assert.equal((await ctx.state()).job, null);
+  assert.equal((await later.state()).job, null);
+
+  // The chosen names still on the web are used and the missing ones ignored.
+  const job = await runJob(later, { action: 'clone', projectId: 5, dir, git: false, selection: ['css', 'index.html'] });
+  assert.equal(job.status, 'done', job.error);
+  assert.deepEqual(job.result.lists.added, ['index.html']);
+  assert.equal(fs.existsSync(path.join(dir, 'styles')), false);
+  assert.deepEqual(readJson(path.join(dir, '.newzen', 'project.json')).filters, { include: ['/index.html'], exclude: [] });
 });
 
 test('jobs: invalid requests are refused before anything is started or written', async (t) => {
@@ -897,6 +1098,146 @@ test('jobs: one job at a time (409); clear keeps a running job; cancel stops it 
   assert.equal((await ctx.state()).job, null, 'clear forgets a finished job');
 });
 
+test('jobs: a second start while the first still renews the login is refused (409); the folder is synced once', async (t) => {
+  const ctx = await setup(t, { token: null });
+  const dir = path.join(ctx.scratch(), 'site');
+  const files = { 'index.html': '<h1>Home</h1>', 'css/site.css': 'body{color:red}', 'img/logo.png': makePng() };
+  setupClone(dir, {
+    files,
+    manifest: { version: 1, projectId: 5, complete: true, files: Object.fromEntries(Object.entries(files).map(([rel, bytes]) => [rel, fingerprint(Buffer.from(bytes))])) },
+    project: { projectId: 5, name: 'Demo Site', git: false, filters: { include: [], exclude: [] } },
+  });
+  // The saved token has expired: a start renews it from the saved browser session, over the network.
+  const cookies = [{ name: '__Secure-next-auth.session-token', value: 'browser-cookie' }];
+  await saveAuth({ method: 'browser', token: makeJwt({ sub: '7', exp: PAST_EXP }), cookies }, path.join(ctx.home, 'auth.json'));
+  ctx.config.content['index.html'] = '<h1>Changed on the web</h1>';
+
+  const pull = { action: 'pull', dir, commit: false };
+  const [started, refused] = await startTwice(ctx, holdRequests(ctx.mock, SESSION), pull, pull);
+  assert.equal(refused.status, 409, refused.text);
+  assert.equal(refused.json.error, BUSY);
+  assert.equal(started.status, 200, started.text);
+  const job = await waitForJob(ctx, started.json.id);
+  assert.equal(job.status, 'done', job.error);
+  assert.deepEqual(job.result.lists.updated, ['index.html']);
+  assert.equal(ctx.mock.requestsFor(SESSION).length, 1, 'only the first start renewed the login');
+  assert.equal(ctx.mock.requestsFor(LIST).length, 1, 'one sync of the folder, not two');
+  assert.equal(fs.readFileSync(path.join(dir, 'index.html'), 'utf8'), '<h1>Changed on the web</h1>');
+  assert.equal(fs.existsSync(path.join(dir, '.newzen', 'lock')), false);
+});
+
+test('jobs: a second start while the first still lists the project is refused (409); a start that fails frees the slot', async (t) => {
+  const ctx = await setup(t);
+  const base = ctx.scratch();
+  const clone = (name, projectId = 5) => ({ action: 'clone', projectId, dir: path.join(base, name), git: false });
+  const [started, refused] = await startTwice(ctx, holdRequests(ctx.mock, LIST), clone('first'), clone('second'));
+  assert.equal(refused.status, 409, refused.text);
+  assert.equal(refused.json.error, BUSY);
+  assert.equal(started.status, 200, started.text);
+  const job = await waitForJob(ctx, started.json.id);
+  assert.equal(job.status, 'done', job.error);
+  assert.equal(job.dir, path.join(base, 'first'));
+  assert.equal((await ctx.state()).job.id, started.json.id, 'the job that runs is the one shown');
+  assert.equal(fs.existsSync(path.join(base, 'second')), false, 'the refused start wrote nothing');
+  assert.equal(ctx.mock.requestsFor(LIST).length, 1);
+  assert.equal(ctx.mock.requestsFor(READ).length, 2, 'one clone downloaded its two text files');
+
+  // A start that fails after taking the slot (here the web refuses the listing) gives it back at once.
+  ctx.config.listing = () => jsonSpec(errorEnvelope(403, 'Bạn không có quyền'), 403);
+  const forbidden = await ctx.post('/api/jobs', clone('third', 6));
+  assert.equal(forbidden.status, 403, forbidden.text);
+  delete ctx.config.listing;
+  const next = await runJob(ctx, clone('third', 6));
+  assert.equal(next.status, 'done', next.error);
+});
+
+test('jobs: a start counts as busy while it still lists the project, before its job exists', async (t) => {
+  const ctx = await setup(t);
+  const dir = path.join(ctx.scratch(), 'site');
+  const gate = holdRequests(ctx.mock, LIST);
+  const start = ctx.post('/api/jobs', { action: 'clone', projectId: 5, dir, git: false });
+  await waitFor(() => gate.count >= 1, { what: 'the start to wait on the listing' });
+  assert.equal((await ctx.state()).job, null, 'no job yet');
+  assert.equal(ctx.ui.busy, true, 'closing the window now would stop the start: the app asks first');
+  gate.release();
+  const started = await start;
+  assert.equal(started.status, 200, started.text);
+  assert.equal((await waitForJob(ctx, started.json.id)).status, 'done');
+  assert.equal(ctx.ui.busy, false);
+});
+
+test('jobs: a cancel while a start still lists the project stops it (409 CANCELLED): no job, nothing written', async (t) => {
+  const ctx = await setup(t);
+  const dir = path.join(ctx.scratch(), 'site');
+  const gate = holdRequests(ctx.mock, LIST);
+  const start = ctx.post('/api/jobs', { action: 'clone', projectId: 5, dir, git: false });
+  await waitFor(() => gate.count >= 1, { what: 'the start to wait on the listing' });
+  assert.deepEqual((await ctx.post('/api/jobs/cancel')).json, { ok: true });
+  // The start gave up the listing it waited on: whatever answers it now comes too late.
+  gate.release();
+  const stopped = await start;
+  assert.equal(stopped.status, 409, stopped.text);
+  assert.deepEqual(stopped.json, { error: 'Đã huỷ trước khi bắt đầu tải.', code: 'CANCELLED' });
+  assert.equal(ctx.ui.busy, false);
+  assert.equal((await ctx.state()).job, null, 'no job was made');
+  assert.equal(fs.existsSync(dir), false, 'nothing was written');
+  assert.equal(ctx.mock.requestsFor(READ).length, 0, 'nothing was downloaded');
+
+  // The slot is free again.
+  const job = await runJob(ctx, { action: 'clone', projectId: 5, dir, git: false });
+  assert.equal(job.status, 'done', job.error);
+});
+
+test('jobs: a cancel while a start still renews the login stops it as soon as the login is back', async (t) => {
+  const ctx = await setup(t, { token: null });
+  const dir = path.join(ctx.scratch(), 'site');
+  // The saved token has expired: a start renews it from the saved browser session, over the network.
+  await saveAuth({ method: 'browser', token: makeJwt({ sub: '7', exp: PAST_EXP }), cookies: BROWSER_COOKIES }, path.join(ctx.home, 'auth.json'));
+  const gate = holdRequests(ctx.mock, SESSION);
+  const start = ctx.post('/api/jobs', { action: 'clone', projectId: 5, dir, git: false });
+  await waitFor(() => gate.count >= 1, { what: 'the start to wait on the login renewal' });
+  assert.equal(ctx.ui.busy, true);
+  assert.deepEqual((await ctx.post('/api/jobs/cancel')).json, { ok: true });
+  gate.release(); // the renewal cannot be called off: it answers, and the start goes no further
+  const stopped = await start;
+  assert.equal(stopped.status, 409, stopped.text);
+  assert.deepEqual(stopped.json, { error: 'Đã huỷ trước khi bắt đầu tải.', code: 'CANCELLED' });
+  assert.equal(ctx.ui.busy, false);
+  assert.equal(ctx.mock.requestsFor(VIEW).length + ctx.mock.requestsFor(LIST).length, 0, 'the project was never asked for');
+  assert.equal(fs.existsSync(dir), false, 'nothing was written');
+});
+
+test('jobs: a job that ends while the state cannot be built leaves no unhandled rejection', async (t) => {
+  const unhandled = trackUnhandledRejections(t);
+  const ctx = await setup(t, { token: null });
+  const authFile = path.join(ctx.home, 'auth.json');
+  await saveAuth({ method: 'paste', token: 'saved-token', cookies: [] }, authFile);
+  const gate = holdReads(ctx.mock);
+  const started = await ctx.post('/api/jobs', { action: 'clone', projectId: 5, dir: path.join(ctx.scratch(), 'site'), git: false });
+  assert.equal(started.status, 200, started.text);
+  await waitFor(() => gate.count >= 1, { what: 'the clone to block on read-file' });
+
+  damageAuthFile(authFile);
+  const events = await openEvents(ctx.port, ctx.ui.key); // an open window: the end of the job pushes the state to it
+  try {
+    gate.release();
+    let ended = null;
+    while (!ended) {
+      const next = await events.next();
+      assert.ok(next, 'the stream stays open');
+      if (next.event === 'job' && next.data?.status !== 'running') ended = next.data;
+    }
+    assert.equal(ended.status, 'done', ended.error);
+    await delay(300); // the state push that follows the job event, which fails
+    assert.deepEqual(unhandled, []);
+  } finally {
+    events.close();
+  }
+  fs.rmSync(authFile);
+  assert.equal((await ctx.state()).job.status, 'done');
+  assert.deepEqual(unhandled, []);
+});
+
 test('jobs: a login that expires during a download fails the job and shows the UI as logged out', async (t) => {
   const ctx = await setup(t, { token: 'tok-1', config: projectConfig({ requireAuth: true, token: 'tok-1' }) });
   const preview = await ctx.post('/api/preview', { ref: '5' });
@@ -905,11 +1246,75 @@ test('jobs: a login that expires during a download fails the job and shows the U
 
   const job = await runJob(ctx, { action: 'clone', projectId: 5, dir: path.join(ctx.scratch(), 'site'), git: false });
   assert.equal(job.status, 'failed');
-  assert.match(job.error, /hết hạn giữa chừng/);
+  assert.equal(job.error, LOGIN_EXPIRED);
   assert.equal(job.result.counts.added, 0);
   const state = await ctx.state();
   assert.deepEqual(state.auth, { loggedIn: false, expired: true, source: 'NEWZEN_TOKEN' });
   assert.deepEqual(state.recent, [], 'a clone cut short by the login is not remembered');
+});
+
+test('jobs: a login refused when the pull lists the project fails the job with advice for the page, not a command', async (t) => {
+  const ctx = await setup(t, { token: 'tok-1', config: projectConfig({ requireAuth: true, token: 'tok-1' }) });
+  const dir = path.join(ctx.scratch(), 'site');
+  assert.equal((await runJob(ctx, { action: 'clone', projectId: 5, dir, git: false })).status, 'done');
+  ctx.config.token = 'tok-2'; // from now on the API refuses the token the UI holds
+
+  const job = await runJob(ctx, { action: 'pull', dir, commit: false });
+  assert.equal(job.status, 'failed');
+  assert.equal(job.error, LOGIN_EXPIRED);
+  assert.equal(job.result, null, 'nothing was synced');
+  assert.deepEqual((await ctx.state()).auth, { loggedIn: false, expired: true, source: 'NEWZEN_TOKEN' });
+
+  // A preview (dry run) has no “Tải tiếp” button: the page offers it again under “Xem trước lại”.
+  const dry = await runJob(ctx, { action: 'pull', dir, dryRun: true, commit: false });
+  assert.equal(dry.status, 'failed');
+  assert.equal(dry.error, LOGIN_EXPIRED_DRY_RUN);
+  assert.equal(dry.result, null);
+  // The same when the login is refused while the preview downloads, after the listing.
+  ctx.config.token = 'tok-1';
+  ctx.mock.enqueue(READ, jsonSpec(errorEnvelope(401, 'Unauthorized'), 401));
+  const cut = await runJob(ctx, { action: 'pull', dir, dryRun: true, commit: false });
+  assert.equal(cut.status, 'failed');
+  assert.ok(cut.result, 'the listing was read');
+  assert.equal(cut.error, LOGIN_EXPIRED_DRY_RUN);
+});
+
+test('jobs: an empty listing stops the pull, with the way to allow it in the page instead of a command-line flag', async (t) => {
+  const ctx = await setup(t);
+  const dir = path.join(ctx.scratch(), 'site');
+  assert.equal((await runJob(ctx, { action: 'clone', projectId: 5, dir, git: false })).status, 'done');
+  ctx.config.items = [];
+
+  const stopped = await runJob(ctx, { action: 'pull', dir, commit: false });
+  assert.equal(stopped.status, 'failed');
+  assert.equal(stopped.error, `Web trả về danh sách file rỗng — dừng lại để không xoá nhầm file ở máy. Kiểm tra lại project trên web. ${MASS_DELETE_ADVICE}`);
+  assert.doesNotMatch(stopped.error, /--allow-mass-delete/);
+  assert.equal(fs.readFileSync(path.join(dir, 'index.html'), 'utf8'), '<h1>Home</h1>', 'nothing was deleted');
+
+  const allowed = await runJob(ctx, { action: 'pull', dir, commit: false, allowMassDelete: true });
+  assert.equal(allowed.status, 'done', allowed.error);
+  assert.deepEqual(sorted(allowed.result.lists.deleted), ['css/site.css', 'img/logo.png', 'index.html']);
+});
+
+test('jobs: a pull that would delete most files keeps them; its warning says how to allow it in the page', async (t) => {
+  const pages = Array.from({ length: 12 }, (_, i) => `p${String(i).padStart(2, '0')}.html`);
+  const ctx = await setup(t, { config: projectConfig({ items: pages.map((page) => ({ path: page })), content: Object.fromEntries(pages.map((page) => [page, `<h1>${page}</h1>`])) }) });
+  const dir = path.join(ctx.scratch(), 'site');
+  assert.equal((await runJob(ctx, { action: 'clone', projectId: 5, dir, git: false })).status, 'done');
+  ctx.config.items = [{ path: pages[0] }]; // 11 of the 12 files are gone from the web
+
+  const held = await runJob(ctx, { action: 'pull', dir, commit: false });
+  assert.equal(held.status, 'done', held.error);
+  assert.equal(held.error, null);
+  assert.equal(held.result.counts.deleted, 0);
+  assert.equal(held.result.counts.warnings, 1);
+  assert.deepEqual(held.result.lists.warnings, [`11/12 file đã biến mất khỏi web — không xoá ở máy cho an toàn. ${MASS_DELETE_ADVICE}`]);
+  assert.ok(pages.every((page) => fs.existsSync(path.join(dir, page))), 'every file is kept');
+
+  const allowed = await runJob(ctx, { action: 'pull', dir, commit: false, allowMassDelete: true });
+  assert.equal(allowed.status, 'done', allowed.error);
+  assert.deepEqual(sorted(allowed.result.lists.deleted), pages.slice(1));
+  assert.deepEqual(allowed.result.lists.warnings, []);
 });
 
 /** A git identity (CI machines may have none) and no commit signing, for this test only. */
@@ -1005,10 +1410,10 @@ test('close(): returns the closed promise, resolves with the reason, and can be 
   const closing = ctx.ui.close('bye');
   assert.equal(closing, ctx.ui.closed);
   assert.equal(ctx.ui.close('ignored'), ctx.ui.closed);
-  assert.equal(await within(closing, 3000, 'close()'), 'bye');
+  assert.equal(await within(closing, 15_000, 'close()'), 'bye');
   await assert.rejects(fetch(`http://127.0.0.1:${ctx.port}/api/ping`, { headers: { 'x-newzen-key': ctx.ui.key } }));
   const neverListened = createUiServer({ idleShutdownMs: 0 });
-  assert.equal(await within(neverListened.close('never started'), 3000, 'close()'), 'never started');
+  assert.equal(await within(neverListened.close('never started'), 15_000, 'close()'), 'never started');
 });
 
 test('close(): stops a running download, lets it record what it wrote, then resolves', async (t) => {
@@ -1021,7 +1426,7 @@ test('close(): stops a running download, lets it record what it wrote, then reso
   assert.equal(ctx.ui.busy, true);
 
   const began = Date.now();
-  assert.equal(await within(ctx.ui.close('app quits'), 6000, 'close()'), 'app quits');
+  assert.equal(await within(ctx.ui.close('app quits'), 15_000, 'close()'), 'app quits');
   assert.ok(Date.now() - began < 4000, 'close() waits for the cancelled download, not for its full grace period');
   assert.equal(ctx.ui.busy, false);
   const manifest = readJson(path.join(dir, '.newzen', 'manifest.json'));
@@ -1032,41 +1437,82 @@ test('close(): stops a running download, lets it record what it wrote, then reso
   await assert.rejects(fetch(`http://127.0.0.1:${ctx.port}/api/ping`, { headers: { 'x-newzen-key': ctx.ui.key } }));
 });
 
+test('close(): a start still renewing the login is stopped too: closed resolves, and no job is made or written afterwards', async (t) => {
+  const ctx = await setup(t, { token: null });
+  const dir = path.join(ctx.scratch(), 'site');
+  // The saved token has expired: a start renews it from the saved browser session, over the network.
+  await saveAuth({ method: 'browser', token: makeJwt({ sub: '7', exp: PAST_EXP }), cookies: BROWSER_COOKIES }, path.join(ctx.home, 'auth.json'));
+  const gate = holdRequests(ctx.mock, SESSION);
+  // Its connection closes with the server, so the start may get no answer at all.
+  const start = ctx.post('/api/jobs', { action: 'clone', projectId: 5, dir, git: false }).catch((err) => err);
+  await waitFor(() => gate.count >= 1, { what: 'the start to wait on the login renewal' });
+  assert.equal(ctx.ui.busy, true, 'the app asks before it quits');
+
+  assert.equal(await within(ctx.ui.close('app quits'), 15_000, 'close()'), 'app quits');
+  // The renewal answers only now, after the server closed: the start goes no further.
+  gate.release();
+  await waitFor(() => !ctx.ui.busy, { what: 'the stopped start to end' });
+  await start;
+  assert.equal(ctx.mock.requestsFor(VIEW).length + ctx.mock.requestsFor(LIST).length, 0, 'the project was never asked for');
+  assert.equal(ctx.mock.requestsFor(READ).length, 0, 'nothing was downloaded');
+  assert.equal(fs.existsSync(dir), false, 'nothing was written into the folder');
+});
+
 test('firstConnectMs: a server that no window connects to closes itself', async (t) => {
-  const began = Date.now();
-  const ctx = await setup(t, { token: null, options: { firstConnectMs: 300 } });
-  assert.equal((await ctx.get('/api/ping')).status, 200, 'an API call is not a window');
-  const reason = await within(ctx.ui.closed, 3000, 'the first-connect timeout');
-  assert.equal(reason, 'không có cửa sổ giao diện nào kết nối');
-  assert.ok(Date.now() - began >= 290, 'not before firstConnectMs');
+  const ctx = await setup(t, { token: null });
+  await withLimits([300, 1200, 4800], async (firstConnectMs) => {
+    const began = Date.now();
+    const { ui, get } = await ctx.start({ firstConnectMs });
+    const ping = await get('/api/ping').catch(() => null);
+    // A ping answered after the limit cannot show that an API call is not a window.
+    if (Date.now() - began >= firstConnectMs) return false;
+    assert.equal(ping?.status, 200, 'an API call is not a window');
+    const reason = await within(ui.closed, 15_000, 'the first-connect timeout');
+    assert.equal(reason, 'không có cửa sổ giao diện nào kết nối');
+    assert.ok(Date.now() - began >= firstConnectMs - 10, 'not before firstConnectMs');
+    return true;
+  });
 });
 
 test('firstConnectMs: a window that connects in time keeps the server open', async (t) => {
-  const ctx = await setup(t, { token: null, options: { firstConnectMs: 500 } });
-  const events = await openEvents(ctx.port, ctx.ui.key);
-  try {
-    assert.equal((await events.next()).event, 'state');
-    await delay(700);
-    assert.equal((await ctx.get('/api/ping')).status, 200);
-  } finally {
-    events.close();
-  }
+  const ctx = await setup(t, { token: null });
+  await withLimits([500, 2000, 8000], async (firstConnectMs) => {
+    const began = Date.now();
+    const { ui, port, get } = await ctx.start({ firstConnectMs });
+    const window = await connectBefore(port, ui.key, began, firstConnectMs);
+    if (!window) return false;
+    try {
+      assert.equal(window.first?.event, 'state');
+      await delay(firstConnectMs + 200);
+      assert.equal((await get('/api/ping')).status, 200);
+    } finally {
+      window.events.close();
+    }
+    return true;
+  });
 });
 
 test('idleShutdownMs: closes after the last window disconnects, but a reload in between keeps it open', async (t) => {
-  const ctx = await setup(t, { token: null, options: { idleShutdownMs: 400 } });
-  const first = await openEvents(ctx.port, ctx.ui.key);
-  assert.equal((await first.next()).event, 'state');
-  first.close();
-  const second = await openEvents(ctx.port, ctx.ui.key);
-  try {
-    assert.equal((await second.next()).event, 'state');
-    await delay(600);
-    assert.equal((await ctx.get('/api/ping')).status, 200, 'a window is still connected');
-  } finally {
-    second.close();
-  }
-  assert.equal(await within(ctx.ui.closed, 3000, 'the idle shutdown'), 'không còn cửa sổ giao diện nào mở');
+  const ctx = await setup(t, { token: null });
+  await withLimits([400, 1600, 6400], async (idleShutdownMs) => {
+    const { ui, port, get } = await ctx.start({ idleShutdownMs });
+    const first = await openEvents(port, ui.key);
+    assert.equal((await first.next()).event, 'state');
+    const left = Date.now();
+    first.close();
+    // The reload: only a window back before the limit shows that it keeps the server open.
+    const second = await connectBefore(port, ui.key, left, idleShutdownMs);
+    if (!second) return false;
+    try {
+      assert.equal(second.first?.event, 'state');
+      await delay(idleShutdownMs + 200);
+      assert.equal((await get('/api/ping')).status, 200, 'a window is still connected');
+    } finally {
+      second.events.close();
+    }
+    assert.equal(await within(ui.closed, 15_000, 'the idle shutdown'), 'không còn cửa sổ giao diện nào mở');
+    return true;
+  });
 });
 
 test('idleShutdownMs: never closes during a download, only once it has ended', async (t) => {
@@ -1086,8 +1532,56 @@ test('idleShutdownMs: never closes during a download, only once it has ended', a
   assert.equal(ctx.ui.busy, true);
   assert.equal((await ctx.get('/api/ping')).status, 200, 'still open while the download runs');
   gate.release();
-  assert.equal(await within(ctx.ui.closed, 4000, 'the idle shutdown'), 'không còn cửa sổ giao diện nào mở');
+  assert.equal(await within(ctx.ui.closed, 15_000, 'the idle shutdown'), 'không còn cửa sổ giao diện nào mở');
   assert.equal(readJson(path.join(dir, '.newzen', 'manifest.json')).complete, true, 'the download finished first');
+});
+
+/**
+ * Starts a clone held on its listing by `gate` while one window is open, then closes that window:
+ * the last one, which arms the idle shutdown. Resolves with { start }: the start's answer, a promise
+ * (returned in an object, as an async function would wait for a promise it returns).
+ */
+async function startThenLeave(ctx, gate, dir) {
+  const events = await openEvents(ctx.port, ctx.ui.key);
+  try {
+    assert.equal((await events.next()).event, 'state');
+    const start = ctx.post('/api/jobs', { action: 'clone', projectId: 5, dir, git: false });
+    await waitFor(() => gate.count >= 1, { what: 'the start to wait on the listing' });
+    return { start };
+  } finally {
+    events.close();
+  }
+}
+
+test('idleShutdownMs: never closes while a start is on its way to its job, only once the job has ended', async (t) => {
+  const ctx = await setup(t, { options: { idleShutdownMs: 100 } });
+  const gate = holdRequests(ctx.mock, LIST);
+  const dir = path.join(ctx.scratch(), 'site');
+  const { start } = await startThenLeave(ctx, gate, dir);
+  await delay(350); // past the idle limit
+  assert.equal(ctx.ui.busy, true);
+  assert.equal((await ctx.get('/api/ping')).status, 200, 'still open while the start waits');
+  gate.release();
+  const started = await start;
+  assert.equal(started.status, 200, started.text);
+  assert.equal(await within(ctx.ui.closed, 15_000, 'the idle shutdown'), 'không còn cửa sổ giao diện nào mở');
+  assert.equal(readJson(path.join(dir, '.newzen', 'manifest.json')).complete, true, 'the download ran first');
+});
+
+test('idleShutdownMs: a start that fails after the last window closed still lets the server close', async (t) => {
+  const ctx = await setup(t, { options: { idleShutdownMs: 100 } });
+  const gate = holdRequests(ctx.mock, LIST);
+  ctx.config.listing = () => jsonSpec(errorEnvelope(403, 'Bạn không có quyền'), 403);
+  const dir = path.join(ctx.scratch(), 'site');
+  const { start } = await startThenLeave(ctx, gate, dir);
+  await delay(350); // past the idle limit
+  assert.equal(ctx.ui.busy, true);
+  assert.equal((await ctx.get('/api/ping')).status, 200, 'still open while the start waits');
+  gate.release();
+  const refused = await start;
+  assert.equal(refused.status, 403, refused.text);
+  assert.equal(await within(ctx.ui.closed, 15_000, 'the idle shutdown'), 'không còn cửa sổ giao diện nào mở');
+  assert.equal(fs.existsSync(dir), false);
 });
 
 test('shutdown: POST /api/shutdown answers, then closes the server', async (t) => {
@@ -1095,7 +1589,7 @@ test('shutdown: POST /api/shutdown answers, then closes the server', async (t) =
   const res = await ctx.post('/api/shutdown');
   assert.equal(res.status, 200);
   assert.deepEqual(res.json, { ok: true });
-  assert.equal(await within(ctx.ui.closed, 3000, 'the shutdown'), 'đóng từ giao diện');
+  assert.equal(await within(ctx.ui.closed, 15_000, 'the shutdown'), 'đóng từ giao diện');
 });
 
 // ---------- events ----------
@@ -1225,28 +1719,119 @@ test('clipboard login: ignores unrelated clipboard text, reports a rejected sess
   assert.equal(state.auth.loggedIn, false);
 });
 
-test(
-  'clipboard login: a clipboard that cannot be read counts as empty and the watch goes on',
-  { todo: 'possible bug: tick() in startClipboardWatch has no catch, so a readClipboard that rejects is an unhandled rejection (kills the process)' },
-  async (t) => {
-    const ctx = await setup(t, {
-      token: null,
-      options: {
-        readClipboard: async () => {
-          throw new Error('clipboard is busy');
-        },
+test('clipboard login: a clipboard that cannot be read counts as empty and the watch goes on', async (t) => {
+  const token = makeJwt({ sub: 'clip', exp: FAR_EXP });
+  let reads = 0;
+  // When the watch asked for the clipboard. A later read waits until the test has seen the state
+  // after the failed one: on a slow machine the next tick (1.5 s) could otherwise come first.
+  const asked = [];
+  let copy;
+  const copied = new Promise((resolve) => (copy = resolve));
+  const ctx = await setup(t, {
+    token: null,
+    config: projectConfig({ requireAuth: true, token }),
+    options: {
+      // Fails the first time (as the desktop app's reader can), then holds a copied session.
+      readClipboard: async () => {
+        asked.push(Date.now());
+        if (asked.length > 1) await copied;
+        reads += 1;
+        if (reads === 1) throw new Error('clipboard is busy');
+        return sessionText(token);
       },
-    });
-    try {
-      assert.equal((await ctx.post('/api/login/clipboard', { open: false })).status, 200);
-      await delay(100);
-      assert.equal((await ctx.state()).login.mode, 'clipboard', 'still waiting for a session');
-    } finally {
-      // Stop the watch inside the test, so no later tick fails after it has ended.
-      await ctx.post('/api/login/cancel');
-    }
-  },
-);
+    },
+  });
+  const authFile = path.join(ctx.home, 'auth.json');
+  try {
+    assert.equal((await ctx.post('/api/login/clipboard', { open: false })).status, 200);
+    await delay(100);
+    assert.equal(reads, 1);
+    const waiting = await ctx.state();
+    assert.equal(waiting.login.mode, 'clipboard', 'still waiting for a session');
+    assert.equal(waiting.login.error, null, 'a failed read is not shown as an error');
+    copy();
+    // The next tick, 1.5 s later, reads the clipboard again and finds the session.
+    const state = await waitFor(
+      async () => {
+        const current = await ctx.state();
+        return current.auth.loggedIn && current.login.mode === null ? current : null;
+      },
+      { what: 'the login from the second read' },
+    );
+    assert.equal(reads, 2);
+    assert.ok(asked[1] - asked[0] >= 1400, `read again ${asked[1] - asked[0]} ms after the failed read: at the next tick, not at once`);
+    assert.equal(state.auth.name, ACCOUNT);
+    assert.equal(readJson(authFile).token, token);
+  } finally {
+    // Stop the watch inside the test, so no later tick runs after it has ended.
+    await ctx.post('/api/login/cancel');
+  }
+});
+
+test('clipboard login: a rejected session reported while the state cannot be built leaves no unhandled rejection', async (t) => {
+  const unhandled = trackUnhandledRejections(t);
+  const ctx = await setup(t, {
+    token: null,
+    config: projectConfig({ requireAuth: true, token: 'the-real-token' }),
+    options: { readClipboard: async () => sessionText('a-token-the-api-rejects') },
+  });
+  const authFile = path.join(ctx.home, 'auth.json');
+  damageAuthFile(authFile);
+  const failedPushes = countFailedPushes(t);
+  // The check of the copied session waits for the test, which then knows the next push follows it.
+  const check = holdRequests(ctx.mock, ME);
+  const events = await openEvents(ctx.port, ctx.ui.key); // an open window: every change pushes the state to it
+  try {
+    const started = await ctx.post('/api/login/clipboard', { open: false });
+    assert.deepEqual(started.json, { ok: true }, 'the watch starts; only the state push after it failed');
+    await waitFor(() => check.count >= 1, { what: 'the copied session to be checked' });
+    const before = failedPushes.count;
+    check.release();
+    // The watch reports the rejected session, then pushes the state, which fails.
+    await waitFor(() => failedPushes.count > before, { what: 'the report of the rejected session' });
+    assert.deepEqual(unhandled, []);
+    const broken = await ctx.get('/api/state');
+    assert.equal(broken.status, 500, 'the page still learns why there is no state');
+    assert.match(broken.json.error, /Không đọc được/);
+
+    fs.rmSync(authFile);
+    const state = await ctx.state();
+    assert.equal(state.login.mode, 'clipboard', 'the watch goes on');
+    assert.match(state.login.error, /không dùng được/);
+  } finally {
+    await ctx.post('/api/login/cancel');
+    events.close();
+  }
+  assert.deepEqual(unhandled, []);
+});
+
+test('auto login: a failure is shown with what the page offers instead, never a command', async (t) => {
+  const ctx = await setup(t, { token: null });
+  // NEWZEN_BROWSER asks for Cốc Cốc, and the folders it is looked for in are empty: no browser is ever started.
+  const { env, found } = browserlessEnv(ctx.scratch('newzen-ui-no-browser-'));
+  if (found.includes('coccoc')) {
+    t.skip('Cốc Cốc is installed where this system always looks for it');
+    return;
+  }
+  setEnvFor(t, { ...env, NEWZEN_BROWSER: 'coccoc' });
+  // Where findBrowser() looks from now on, in this process, there is no Cốc Cốc to start.
+  assert.equal(browserCandidates().coccoc.some((file) => fs.existsSync(file)), false, 'Cốc Cốc is out of sight');
+  assert.deepEqual((await ctx.post('/api/login/auto', {})).json, { ok: true });
+  const state = await waitFor(
+    async () => {
+      const current = await ctx.state();
+      return current.login.error ? current : null;
+    },
+    { what: 'the login error' },
+  );
+  assert.equal(state.login.mode, null, 'the attempt is over');
+  assert.equal(
+    state.login.error,
+    'Không thấy coccoc trên máy. Hãy dùng cách “Từ trình duyệt đang dùng” (bấm “Mở trang phiên & tự nhận”).',
+  );
+  assert.doesNotMatch(state.login.error, /newzen |--browser|--auto/);
+  assert.equal(state.auth.loggedIn, false);
+});
 
 test('paste login: needs a token in the text, refuses one the API rejects, and saves a good one', async (t) => {
   const token = makeJwt({ sub: 'paste', exp: FAR_EXP });
