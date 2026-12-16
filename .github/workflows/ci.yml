@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Node ${{ matrix.node }} · ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    # Windows is what the app is built for. The command line also runs on macOS and Linux; those
+    # runs are informative and do not fail the workflow.
+    continue-on-error: ${{ matrix.experimental }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+        node: [18, 20, 22, 24]
+        experimental: [false]
+        include:
+          - os: ubuntu-latest
+            node: 22
+            experimental: true
+          - os: macos-latest
+            node: 22
+            experimental: true
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ matrix.node }}
+
+      # The tests create git repositories and commit to them.
+      - name: Git identity for the tests
+        run: |
+          git config --global user.name "CI"
+          git config --global user.email "ci@example.invalid"
+
+      # The command line has no dependencies, so the tests need no npm install.
+      - name: Test
+        run: node --test
