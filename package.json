@@ -42,12 +42,97 @@
     "ui": "node bin/newzen.mjs ui",
     "newzen": "node bin/newzen.mjs",
     "test": "node --test",
-    "icons": "electron scripts/make-icons.mjs"
+    "icons": "electron scripts/make-icons.mjs",
+    "dist": "electron-builder --win --publish never",
+    "dist:dir": "electron-builder --win dir --publish never",
+    "dist:linux": "electron-builder --linux --publish never",
+    "dist:mac": "electron-builder --mac --publish never"
   },
   "private": true,
   "license": "UNLICENSED",
   "devDependencies": {
     "electron": "45.7.0",
     "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "io.github.nhat12072002.newzenclone",
+    "productName": "NewZen Clone",
+    "copyright": "Copyright © 2026 Nhat12072002",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "desktop/**/*",
+      "src/**/*",
+      "ui/**/*",
+      "package.json"
+    ],
+    "asar": true,
+    "electronLanguages": [
+      "en-US",
+      "vi"
+    ],
+    "electronFuses": {
+      "runAsNode": false,
+      "enableCookieEncryption": true,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "enableEmbeddedAsarIntegrityValidation": true,
+      "onlyLoadAppFromAsar": true,
+      "grantFileProtocolExtraPrivileges": false
+    },
+    "win": {
+      "icon": "build/icon.png",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "NewZen Clone",
+      "uninstallDisplayName": "NewZen Clone",
+      "runAfterFinish": true,
+      "deleteAppDataOnUninstall": false,
+      "installerLanguages": [
+        "vi_VN"
+      ],
+      "language": "1066",
+      "artifactName": "NewZen-Clone-Setup-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "NewZen-Clone-${version}-Portable.${ext}"
+    },
+    "linux": {
+      "target": [
+        "AppImage"
+      ],
+      "category": "Development",
+      "icon": "build/icon.png",
+      "artifactName": "NewZen-Clone-${version}-${arch}.${ext}"
+    },
+    "mac": {
+      "target": [
+        "dmg"
+      ],
+      "category": "public.app-category.developer-tools",
+      "icon": "build/icon.png",
+      "artifactName": "NewZen-Clone-${version}-${arch}.${ext}"
+    }
   }
 }
