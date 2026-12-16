@@ -79,6 +79,25 @@ const LIST_HINTS = {
   warnings: 'Cần để ý, nhưng không làm hỏng lượt tải.',
 };
 
+// A preview ("Xem trước thay đổi") changes nothing on disk, so its results say what a real update
+// would do. Kinds missing here read the same in both.
+const DRY_LABELS = {
+  added: 'Sẽ tải mới',
+  updated: 'Sẽ cập nhật',
+  deleted: 'Sẽ xoá',
+  conflicts: 'Sẽ xung đột',
+  backedUp: 'Sẽ sao lưu',
+};
+
+const DRY_HINTS = {
+  added: 'File chưa có ở máy — sẽ được tải về.',
+  updated: 'File đổi trên web — sẽ được cập nhật ở máy.',
+  deleted: 'File đã bị xoá trên web — sẽ bị xoá ở máy.',
+  conflicts: 'Cả máy và web đều đổi: bản ở máy sẽ được giữ, bản web sẽ được lưu vào .newzen/conflicts/ để bạn tự gộp.',
+  keptDeleted: 'Web đã xoá nhưng bạn có sửa ở máy: sẽ giữ lại và không theo dõi nữa.',
+  backedUp: 'Bản ở máy sẽ được sao lưu vào .newzen/backup/ trước khi lấy bản web.',
+};
+
 // ---------- helpers ----------
 
 const $ = (id) => document.getElementById(id);
@@ -174,7 +193,8 @@ const byName = (a, b) => a.localeCompare(b, 'vi', { sensitivity: 'base', numeric
 function setBusy(button, busy, busyText) {
   if (!button) return;
   if (busy) {
-    button._saved = [...button.childNodes];
+    // Already busy: keep the content saved the first time, not the spinner.
+    button._saved ??= [...button.childNodes];
     button.disabled = true;
     button.replaceChildren(h('span', { class: 'spinner' }), busyText ?? '');
   } else if (button._saved) {
@@ -265,6 +285,24 @@ function setConn(state) {
   $('conn-text').textContent = state === 'online' ? 'Đã kết nối' : state === 'offline' ? 'Mất kết nối' : 'Đang kết nối lại…';
 }
 
+/**
+ * Shows (or hides again) the "Công cụ đã đóng" overlay. While it shows, nothing else on the page can
+ * be used: the toasts and the update notice, which sit above the page, are hidden; the folder dialog,
+ * which would sit above the overlay, is closed; everything else is made inert (no clicks, no keyboard
+ * focus, hidden from screen readers), and focus moves to the overlay. If the connection comes back,
+ * the page, its toasts and the update notice come back with it.
+ */
+function setGone(gone) {
+  const overlay = $('gone');
+  if (overlay.hidden === !gone) return;
+  const dialog = $('folder-dialog');
+  if (gone && dialog.open) dialog.close();
+  for (const el of document.body.children) if (el !== overlay) el.inert = gone;
+  $('toasts').hidden = gone;
+  overlay.hidden = !gone;
+  if (gone) $('gone-card').focus();
+}
+
 async function streamEvents() {
   let failures = 0;
   for (;;) {
@@ -277,7 +315,7 @@ async function streamEvents() {
       if (!res.ok || !res.body) throw new Error('stream');
       failures = 0;
       setConn('online');
-      $('gone').hidden = true;
+      setGone(false);
       const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
       let buffer = '';
       for (;;) {
@@ -306,7 +344,7 @@ async function streamEvents() {
     } catch {}
     failures += 1;
     setConn(failures > 2 ? 'offline' : 'reconnecting');
-    if (failures > 2 || app.quitting) $('gone').hidden = false;
+    if (failures > 2 || app.quitting) setGone(true);
     await sleep(Math.min(5000, 700 * failures));
   }
 }
@@ -423,7 +461,7 @@ function bindAccount() {
     const card = $('gone').querySelector('.gone-card');
     card.querySelector('h2').textContent = 'Đã thoát NewZen Clone';
     card.querySelector('p').textContent = 'Bạn có thể đóng cửa sổ này. Lần sau mở lại bằng ứng dụng NewZen Clone hoặc “NewZen Clone.cmd”.';
-    $('gone').hidden = false;
+    setGone(true);
   });
 }
 
@@ -537,7 +575,8 @@ function bindSearch() {
   });
   input.addEventListener('paste', () => {
     setTimeout(() => {
-      if (looksLikeRef(input.value) && app.job?.status !== 'running') form.requestSubmit();
+      // requestSubmit() ignores the disabled submit button, so a preview still loading is checked here.
+      if (looksLikeRef(input.value) && app.job?.status !== 'running' && !app.preview?.loading) form.requestSubmit();
     }, 0);
   });
   document.addEventListener('keydown', (event) => {
@@ -578,8 +617,11 @@ async function loadPreview(ref) {
       app.preview = { error: err.message, seq };
     }
   } finally {
-    setBusy($('btn-preview'), false);
-    renderWork();
+    // An older request that ends late leaves the button to the latest one.
+    if (seq === app.previewSeq) {
+      setBusy($('btn-preview'), false);
+      renderWork();
+    }
   }
 }
 
@@ -603,17 +645,33 @@ function syncDesktop(job) {
   watchedJob = null;
   const counts = job.result?.counts ?? {};
   const changes = (counts.added ?? 0) + (counts.updated ?? 0) + (counts.deleted ?? 0);
+  const failed = counts.failed ?? 0;
+  const conflicts = counts.conflicts ?? 0;
   let title = 'Lượt tải bị lỗi';
   let detail = job.error ?? '';
   if (job.status === 'cancelled') title = 'Đã dừng lượt tải';
-  else if (job.status === 'done' && job.action === 'clone') {
-    title = 'Đã tải xong';
-    detail = `${fmtInt(counts.added ?? 0)} file`;
-  } else if (job.status === 'done') {
-    title = job.dryRun ? 'Đã so sánh xong' : changes ? 'Đã cập nhật xong' : 'Đã là bản mới nhất';
-    detail = changes ? `${fmtInt(changes)} thay đổi` : 'Không có gì thay đổi';
+  else if (job.status === 'done') {
+    // In the background this is all the user sees of the run: failures and conflicts come first.
+    const conflictText = `${fmtInt(conflicts)} xung đột cần gộp`;
+    if (failed) title = failedTitle(job, failed);
+    else if (job.action === 'clone') title = 'Đã tải xong';
+    else if (job.dryRun) title = 'Đã so sánh xong';
+    else title = changes ? 'Đã cập nhật xong' : conflicts ? conflictText : 'Đã là bản mới nhất';
+    const facts = [];
+    if (job.action === 'clone') facts.push(`${fmtInt(counts.added ?? 0)} file`);
+    else if (changes) facts.push(`${fmtInt(changes)} thay đổi`);
+    if (conflicts && title !== conflictText) facts.push(conflictText);
+    // A preview changed nothing yet: what it found is said in the future, as on its card
+    // ("Sẽ có 2 xung đột cần gộp", "Sẽ có 5 thay đổi và 2 xung đột cần gộp").
+    if (!facts.length) detail = failed || conflicts ? '' : 'Không có gì thay đổi';
+    else detail = job.dryRun ? `Sẽ có ${facts.join(' và ')}` : facts.join(' · ');
   }
   desktop.notify(title, [job.label, detail].filter(Boolean).join(' · '));
+}
+
+/** The headline of a run that ended with files it could not download. */
+function failedTitle(job, failed) {
+  return `${job.dryRun ? 'So sánh xong' : 'Xong'}, ${fmtInt(failed)} file lỗi`;
 }
 
 function renderWork() {
@@ -946,7 +1004,7 @@ function buildDest() {
           onChange: (on) => (app.options.commit = on),
         }),
         h('div', { class: 'range' }, h('div', { class: 'range-head' }, h('span', { text: 'Số file tải song song' }), rangeValue), range),
-        h('label', { class: 'check only-pull' }, force, h('span', { text: 'Lấy bản web cho mọi xung đột (bản ở máy được sao lưu vào .newzen/backup/ trước)' })),
+        h('label', { class: 'check only-pull' }, force, h('span', { text: 'Lấy bản web cho các xung đột chưa gộp, tải lại file đã xoá ở máy và xoá cả file đã sửa mà web đã xoá (bản ở máy được sao lưu vào .newzen/backup/ trước)' })),
         h('label', { class: 'check only-pull' }, mass, h('span', { text: 'Cho phép xoá hàng loạt khi web đã xoá quá nửa số file' })),
       ),
     ),
@@ -1067,23 +1125,38 @@ async function startRun({ dryRun }) {
         git: app.options.git,
         concurrency: app.options.concurrency,
       };
-  const button = dryRun ? $('btn-dry') : $('btn-run');
-  setBusy(button, true, 'Đang bắt đầu…');
-  try {
-    app.job = await post('/api/jobs', body);
-    renderWork();
-  } catch (err) {
-    setBusy(button, false);
-    handleError(err);
-  }
+  await launch(body, dryRun ? $('btn-dry') : $('btn-run'));
 }
 
-async function pullDir(dir, extra = {}) {
+async function pullDir(dir, extra = {}, button = null, busyText) {
+  await launch({ action: 'pull', dir, commit: true, concurrency: app.options.concurrency, ...extra }, button, busyText);
+}
+
+// True while a POST /api/jobs is on its way. Every button that starts a run goes through launch(),
+// so a double click (or a second button) cannot start a second run before the first one is known.
+let starting = false;
+
+// The options of the last run this page started, with its job id. Retrying that run (buildDone)
+// uses them again: the options set in the page may have been chosen for another folder (a run
+// started from the recent list has none), and a retry must not delete or overwrite more than the
+// run it repeats.
+let launched = null;
+
+async function launch(body, button, busyText = 'Đang bắt đầu…') {
+  if (starting) return;
+  starting = true;
+  setBusy(button, true, busyText);
   try {
-    app.job = await post('/api/jobs', { action: 'pull', dir, commit: true, concurrency: app.options.concurrency, ...extra });
+    const job = await post('/api/jobs', body);
+    launched = { id: job?.id, commit: body.commit !== false, force: Boolean(body.force), allowMassDelete: Boolean(body.allowMassDelete) };
+    app.job = job;
     renderWork();
   } catch (err) {
     handleError(err);
+  } finally {
+    starting = false;
+    // After a start the button is usually gone (the card shows the run); otherwise it works again.
+    setBusy(button, false);
   }
 }
 
@@ -1179,7 +1252,7 @@ function updateRunning(job) {
         { title: item.error || item.path },
         h('span', { class: `tone-${meta.tone}` }, icon(meta.icon)),
         h('span', { class: 'feed-path', text: item.path }),
-        h('span', { class: 'feed-size', text: item.error ? 'lỗi' : item.status === 'deleted' ? 'đã xoá' : fmtBytes(item.bytes) }),
+        h('span', { class: 'feed-size', text: item.error ? 'lỗi' : item.status === 'deleted' ? (job.dryRun ? 'sẽ xoá' : 'đã xoá') : fmtBytes(item.bytes) }),
       ),
     );
   }
@@ -1194,15 +1267,37 @@ function buildDone(job) {
   jobRefs = null;
   const res = job.result;
   const counts = res?.counts ?? {};
-  const problems = (counts.failed ?? 0) + (counts.conflicts ?? 0);
+  const failed = counts.failed ?? 0;
+  const conflicts = counts.conflicts ?? 0;
+  const problems = failed + conflicts;
   const tone = job.status === 'failed' ? 'bad' : job.status === 'cancelled' || problems ? 'warn' : 'ok';
   const changes = (counts.added ?? 0) + (counts.updated ?? 0) + (counts.deleted ?? 0);
   let title;
-  if (job.status === 'failed') title = 'Chưa tải xong';
+  if (job.status === 'failed') title = job.dryRun ? 'Chưa so sánh xong' : 'Chưa tải xong';
   else if (job.status === 'cancelled') title = 'Đã dừng giữa chừng';
+  else if (failed) title = failedTitle(job, failed);
   else if (job.action === 'clone') title = 'Đã tải xong';
-  else if (job.dryRun) title = changes ? `Sẽ có ${fmtInt(changes)} thay đổi` : 'Không có gì thay đổi';
-  else title = changes ? 'Đã cập nhật xong' : 'Đã là bản mới nhất';
+  else if (job.dryRun) title = changes ? `Sẽ có ${fmtInt(changes)} thay đổi` : conflicts ? `Sẽ có ${fmtInt(conflicts)} xung đột cần gộp` : 'Không có gì thay đổi';
+  else title = changes ? 'Đã cập nhật xong' : conflicts ? `${fmtInt(conflicts)} xung đột cần gộp` : 'Đã là bản mới nhất';
+
+  // The run offered again. A preview is retried as a preview, never as a real update, and every
+  // retry runs with the options of the run it repeats ("Commit các file vừa cập nhật" included).
+  let retry = null;
+  if (job.dryRun && (job.status !== 'done' || failed)) retry = { text: 'Xem trước lại', icon: 'eye', dryRun: true };
+  else if (job.status !== 'done') retry = { text: 'Tải tiếp', icon: 'refresh', dryRun: false };
+  else if (failed) retry = { text: 'Thử lại các file lỗi', icon: 'refresh', dryRun: false };
+  const rerun = (dryRun, button) => {
+    // A run this page did not start (it was reloaded since, or another tab started it): the commit
+    // switch as set now, and neither "force" nor mass deletion, which nothing shows it ran with.
+    const options = launched?.id === job.id ? launched : { commit: app.options.commit, force: false, allowMassDelete: false };
+    return pullDir(job.dir, { dryRun, commit: options.commit, force: options.force, allowMassDelete: options.allowMassDelete }, button);
+  };
+  const hintFor = (kind) => {
+    if (kind === 'failed' && retry) {
+      return retry.dryRun ? `Không tải được nên chưa so sánh được — bấm “${retry.text}” để thử lại.` : `Không tải được — bấm “${retry.text}” để tải lại các file này.`;
+    }
+    return (job.dryRun && DRY_HINTS[kind]) || LIST_HINTS[kind] || '';
+  };
 
   const parts = [job.label];
   if (res) {
@@ -1228,6 +1323,10 @@ function buildDone(job) {
     h('div', { class: 'done-hero' }, mark, h('div', {}, h('h2', { text: title }), h('p', { text: parts.join(' · ') }))),
   );
   if (job.error) card.append(h('p', { class: 'alert alert-bad', role: 'alert', style: { 'margin-top': '18px' } }, icon('alert'), h('span', { text: job.error })));
+  if (job.dryRun && (job.status !== 'done' || changes || problems)) {
+    const note = job.status === 'done' ? 'Chưa thay đổi gì ở máy — bấm “Áp dụng thay đổi” để thực hiện.' : 'Chưa thay đổi gì ở máy — đây chỉ là bản xem trước.';
+    card.append(h('p', { class: 'alert alert-info', style: { 'margin-top': '18px' } }, icon('eye'), h('span', { text: note })));
+  }
 
   if (res) {
     const tiles = h('div', { class: 'tiles', role: 'group', 'aria-label': 'Kết quả' });
@@ -1237,7 +1336,7 @@ function buildDone(job) {
       for (const tile of tiles.children) tile.setAttribute('aria-pressed', String(tile.dataset.kind === kind));
       const list = res.lists[kind] ?? [];
       detail.replaceChildren(
-        h('div', { class: 'detail-head', text: LIST_HINTS[kind] ?? '' }),
+        h('div', { class: 'detail-head', text: hintFor(kind) }),
         list.length
           ? h(
               'ul',
@@ -1255,7 +1354,7 @@ function buildDone(job) {
     };
     for (const kind of kinds) {
       const meta = STATUS[kind];
-      const label = kind === 'added' && res.mode === 'clone' ? 'Đã tải' : meta.label;
+      const label = job.dryRun ? (DRY_LABELS[kind] ?? meta.label) : kind === 'added' && res.mode === 'clone' ? 'Đã tải' : meta.label;
       const tile = h('button', { class: 'tile', type: 'button', dataset: { kind, tone: meta.tone }, 'aria-pressed': 'false' }, h('b', { text: fmtInt(counts[kind]) }), h('span', { text: label }));
       tile.addEventListener('click', () => show(kind));
       tiles.append(tile);
@@ -1288,17 +1387,12 @@ function buildDone(job) {
   const actions = h('div', { class: 'actions' });
   const add = (cls, iconName, text, onClick) => {
     const button = h('button', { class: `btn ${cls}`, type: 'button' }, icon(iconName), text);
-    button.addEventListener('click', onClick);
+    button.addEventListener('click', () => onClick(button));
     actions.append(button);
     return button;
   };
-  if (job.dryRun && job.status === 'done') {
-    add('btn-primary btn-lg', 'check', 'Áp dụng thay đổi', () =>
-      pullDir(job.dir, { commit: app.options.commit, force: app.options.force, allowMassDelete: app.options.allowMassDelete }),
-    );
-  } else if (job.status !== 'done') {
-    add('btn-primary btn-lg', 'refresh', 'Tải tiếp', () => pullDir(job.dir));
-  }
+  if (job.dryRun && job.status === 'done') add('btn-primary btn-lg', 'check', 'Áp dụng thay đổi', (button) => rerun(false, button));
+  if (retry) add(actions.childElementCount ? 'btn-secondary btn-lg' : 'btn-primary btn-lg', retry.icon, retry.text, (button) => rerun(retry.dryRun, button));
   add('btn-secondary btn-lg', 'folderOpen', 'Mở thư mục', () => openDir(job.dir));
   add('btn-ghost btn-lg', 'copy', 'Copy đường dẫn', async () => {
     try {
@@ -1340,9 +1434,16 @@ function iconButton(name, label, onClick, disabled = false) {
   return button;
 }
 
+let recentKey = null;
+
 function renderRecent() {
   const list = app.state?.recent ?? [];
   const running = app.job?.status === 'running';
+  // Rebuilt only when what it shows changes. During a run a job event comes every ~120 ms, and
+  // replacing the buttons that often swallows clicks on them and drops keyboard focus.
+  const k = JSON.stringify([running, list, list.map((entry) => timeAgo(entry.at))]);
+  if (k === recentKey) return;
+  recentKey = k;
   $('recent-count').textContent = list.length ? fmtInt(list.length) : '';
   $('recent-empty').hidden = list.length > 0;
   $('recent-list').replaceChildren(
@@ -1350,6 +1451,7 @@ function renderRecent() {
       const title = entry.name || `Project #${entry.projectId}`;
       const sub = entry.exists ? `${entry.at ? `${timeAgo(entry.at)} · ` : ''}${shortPath(entry.dir, 30)}` : `Thư mục không còn: ${shortPath(entry.dir, 24)}`;
       const main = h('div', { class: 'recent-main', title: entry.dir }, h('b', { text: title }), h('span', { text: sub }));
+      const update = entry.exists ? iconButton('refresh', 'Cập nhật', () => pullDir(entry.dir, {}, update, ''), running) : null;
       const item = h(
         'li',
         { class: `recent${entry.exists ? '' : ' missing'}` },
@@ -1358,7 +1460,7 @@ function renderRecent() {
         h(
           'div',
           { class: 'recent-actions' },
-          entry.exists ? iconButton('refresh', 'Cập nhật', () => pullDir(entry.dir), running) : null,
+          update,
           entry.exists ? iconButton('folderOpen', 'Mở thư mục', () => openDir(entry.dir)) : null,
           iconButton('x', 'Bỏ khỏi danh sách', () => post('/api/recent/forget', { dir: entry.dir }).catch(handleError)),
         ),
@@ -1366,6 +1468,7 @@ function renderRecent() {
       if (entry.exists && !running) {
         main.style.setProperty('cursor', 'pointer');
         main.addEventListener('click', () => {
+          if (app.preview?.loading) return; // one preview at a time: a double click would start two
           $('ref').value = String(entry.projectId);
           loadPreview(String(entry.projectId));
         });
@@ -1377,7 +1480,8 @@ function renderRecent() {
 
 // ---------- folder picker ----------
 
-const fd = { data: null };
+// data: the folder the dialog shows. seq: counts navigations, so only the latest one renders.
+const fd = { data: null, seq: 0 };
 
 function joinPath(parent, name) {
   const sep = app.state?.sep ?? '\\';
@@ -1445,23 +1549,45 @@ async function openFolderDialog() {
   const dialog = $('folder-dialog');
   const dirName = app.preview?.project?.dirName ?? 'project';
   $('fd-sub').textContent = `Project sẽ nằm trong thư mục con “${dirName}” (hoặc ngay trong thư mục bạn chọn nếu nó đang trống). Chọn thư mục đã có bản tải của project để cập nhật nó.`;
+  fdError(null);
   if (!dialog.open) dialog.showModal();
   const start = parentOf(app.dest) || app.state?.cloneRoot || '';
   await fdLoad(start);
 }
 
+/**
+ * Shows (or, with null, clears) an error inside the folder dialog. A toast would sit under the
+ * modal dialog's backdrop, where it cannot be read.
+ */
+function fdError(message) {
+  const el = $('fd-error');
+  el.hidden = !message;
+  el.replaceChildren(...(message ? [icon('alert'), h('span', { text: message })] : []));
+}
+
+/**
+ * Opens a folder in the dialog. A folder that cannot be read shows the quick places instead, with
+ * the reason. Only the latest navigation shows its list or its error: a click made while an earlier
+ * folder (or that fallback) is still loading wins over it, whichever answer comes back last.
+ */
 async function fdLoad(target) {
+  const seq = ++fd.seq;
   const list = $('fd-list');
+  const read = (dir) => get(`/api/folders?path=${encodeURIComponent(dir ?? '')}`).then((data) => ({ data }), (error) => ({ error }));
+  fdError(null);
   list.replaceChildren(h('li', { class: 'note', text: 'Đang mở…' }));
-  try {
-    fd.data = await get(`/api/folders?path=${encodeURIComponent(target ?? '')}`);
-    renderFolders();
-  } catch (err) {
-    if (target) {
-      toast('bad', err.message);
-      await fdLoad('');
-    } else list.replaceChildren(h('li', { class: 'note', text: err.message }));
+  let shown = await read(target);
+  if (seq !== fd.seq) return;
+  const unreadable = target ? shown.error : null;
+  if (unreadable) {
+    shown = await read('');
+    if (seq !== fd.seq) return;
   }
+  if (shown.data) {
+    fd.data = shown.data;
+    renderFolders();
+  } else list.replaceChildren(h('li', { class: 'note', text: shown.error.message }));
+  if (unreadable) fdError(unreadable.message);
 }
 
 function renderFolders() {
@@ -1515,8 +1641,21 @@ function bindFolderDialog() {
   const close = () => dialog.close();
   $('fd-close').addEventListener('click', close);
   $('fd-cancel').addEventListener('click', close);
+  // A click on the backdrop closes the dialog. The press must start and end there: a click that
+  // starts inside (selecting text in the name box, say) and ends over the backdrop, or the other way
+  // round, also targets the dialog itself.
+  let pressedBackdrop = false;
+  let releasedBackdrop = false;
+  dialog.addEventListener('pointerdown', (event) => {
+    pressedBackdrop = event.target === dialog;
+  });
+  dialog.addEventListener('pointerup', (event) => {
+    releasedBackdrop = event.target === dialog;
+  });
   dialog.addEventListener('click', (event) => {
-    if (event.target === dialog) close();
+    if (event.target === dialog && pressedBackdrop && releasedBackdrop) close();
+    pressedBackdrop = false;
+    releasedBackdrop = false;
   });
   $('fd-choose').addEventListener('click', async () => {
     const chosen = fd.data?.path;
@@ -1525,6 +1664,7 @@ function bindFolderDialog() {
     await applyChosenFolder(chosen);
   });
   const create = async () => {
+    fdError(null);
     const name = $('fd-new').value.trim();
     if (!name || !fd.data?.path) {
       $('fd-new').focus();
@@ -1535,10 +1675,17 @@ function bindFolderDialog() {
       $('fd-new').value = '';
       await fdLoad(made.path);
     } catch (err) {
-      handleError(err);
+      if (err?.code === 'KEY' || err?.code === 'LOGIN') {
+        close();
+        handleError(err);
+      } else {
+        fdError(err?.message || 'Không tạo được thư mục.');
+        $('fd-new').focus();
+      }
     }
   };
   $('fd-create').addEventListener('click', create);
+  $('fd-new').addEventListener('input', () => fdError(null));
   $('fd-new').addEventListener('keydown', (event) => {
     if (event.key === 'Enter') {
       event.preventDefault();
@@ -1563,6 +1710,52 @@ function toast(kind, text, ms = 4200) {
   }, ms);
 }
 
+// ---------- update notice (desktop app) ----------
+
+/**
+ * Desktop app only: asks the app, once per page load, whether a newer release exists (the answer
+ * can take a few seconds) and if so shows a notice that stays until the user closes it.
+ * Builds of the app without getUpdate(), and a normal browser, show nothing.
+ */
+async function checkForUpdate() {
+  if (typeof desktop?.getUpdate !== 'function') return;
+  let info = null;
+  try {
+    info = await desktop.getUpdate();
+  } catch {
+    return;
+  }
+  // Only the project's release pages: the link opens in the default browser.
+  const url = typeof info?.url === 'string' ? info.url : '';
+  if (!url.startsWith('https://github.com/')) return;
+  const version = typeof info.version === 'string' ? info.version.trim().slice(0, 40) : '';
+  showUpdateNotice(version, url);
+}
+
+function showUpdateNotice(version, url) {
+  const download = h('button', { class: 'btn btn-primary btn-sm', type: 'button' }, icon('download'), h('span', { text: 'Tải bản mới' }));
+  download.addEventListener('click', () => window.open(url, '_blank', 'noopener,noreferrer'));
+  const close = h('button', { class: 'icon-btn', type: 'button', title: 'Đóng', 'aria-label': 'Đóng thông báo' }, icon('x'));
+  const note = h(
+    'div',
+    { class: 'toast toast-update', role: 'status' },
+    h('span', { class: 'update-icon' }, icon('arrowUp')),
+    h(
+      'div',
+      { class: 'update-body' },
+      h('strong', { class: 'update-title', text: version ? `Đã có NewZen Clone ${version}` : 'Đã có bản NewZen Clone mới' }),
+      app.state?.version ? h('span', { class: 'update-sub', text: `Bạn đang dùng bản ${app.state.version}.` }) : null,
+      h('div', { class: 'update-actions' }, download),
+    ),
+    close,
+  );
+  close.addEventListener('click', () => {
+    note.classList.add('leaving');
+    setTimeout(() => note.remove(), 300);
+  });
+  $('toasts').prepend(note);
+}
+
 // ---------- start ----------
 
 $('gone-icon').replaceChildren(icon('power'));
@@ -1577,4 +1770,5 @@ if (!key) {
     if (!$('view-main').hidden && !app.job) renderRecent();
   }, 60_000);
   streamEvents();
+  checkForUpdate();
 }

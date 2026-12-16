@@ -210,6 +210,7 @@
             <ul class="folders" id="fd-list" role="listbox" aria-label="Thư mục con"></ul>
           </div>
         </div>
+        <p class="alert alert-bad dialog-alert" id="fd-error" role="alert" hidden></p>
         <footer class="dialog-foot">
           <div class="newfolder">
             <input id="fd-new" type="text" placeholder="Tên thư mục mới" spellcheck="false" />
@@ -223,10 +224,10 @@
     </dialog>
 
     <div class="overlay" id="gone" hidden>
-      <div class="card gone-card">
+      <div class="card gone-card" id="gone-card" role="dialog" aria-modal="true" aria-labelledby="gone-title" aria-describedby="gone-text" tabindex="-1">
         <div class="fatal-icon" id="gone-icon"></div>
-        <h2>Công cụ đã đóng</h2>
-        <p>NewZen Clone đã tắt (đóng giao diện là công cụ tự tắt). Mở lại ứng dụng <strong>NewZen Clone</strong>, file <strong>NewZen Clone.cmd</strong> hoặc lệnh <code>newzen ui</code> để tiếp tục.</p>
+        <h2 id="gone-title">Công cụ đã đóng</h2>
+        <p id="gone-text">NewZen Clone đã tắt (đóng giao diện là công cụ tự tắt). Mở lại ứng dụng <strong>NewZen Clone</strong>, file <strong>NewZen Clone.cmd</strong> hoặc lệnh <code>newzen ui</code> để tiếp tục.</p>
       </div>
     </div>
 
