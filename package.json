@@ -32,7 +32,8 @@
     "bin",
     "desktop",
     "src",
-    "ui"
+    "ui",
+    "README.md"
   ],
   "engines": {
     "node": ">=18.17"
