@@ -17,6 +17,7 @@ import {
   makeFilter,
   planEntries,
 } from '../src/paths.mjs';
+import { clean } from '../src/ui.mjs';
 import { tmpDir } from './helpers/util.mjs';
 
 const WIN = { platform: 'win32' };
@@ -25,7 +26,7 @@ const PLATFORMS = ['win32', 'linux', 'darwin'];
 
 /** C0/C1 controls and Unicode's Bidi_Control set, written independently of the regex under test. */
 const CONTROL_OR_BIDI = /[\p{Cc}\p{Bidi_Control}]/u;
-/** ARABIC LETTER MARK: the one Bidi_Control character the source does not list (see the todo test). */
+/** ARABIC LETTER MARK: the one Bidi_Control character outside U+200E..U+2069, so the easiest one to leave out. */
 const ALM = '\u061c';
 
 const show = (value) => JSON.stringify(value);
@@ -40,7 +41,7 @@ test('toSafeRelative: every C0/C1 control and bidi control is refused, and nothi
   const wrongLinux = [];
   for (let cp = 0; cp <= 0xffff; cp += 1) {
     const ch = String.fromCharCode(cp);
-    if (ch === '/' || ch === '\\' || ch === ALM) continue; // separators split the name; ALM: todo test below
+    if (ch === '/' || ch === '\\') continue; // separators split the name
     const r = toSafeRelative(probe(ch), NIX);
     const expectRefused = CONTROL_OR_BIDI.test(ch);
     if (r.ok === expectRefused || (!r.ok && !/điều khiển/.test(r.reason))) wrongLinux.push(hex(cp));
@@ -86,15 +87,15 @@ test('toSafeRelative: terminal escapes and Trojan-source names are refused on ev
   }
 });
 
-test(
-  'toSafeRelative: U+061C ARABIC LETTER MARK is refused like the other bidi controls',
-  { todo: 'possible bug: CONTROL (src/paths.mjs:8) lists every Unicode Bidi_Control char except U+061C' },
-  () => {
-    for (const platform of PLATFORMS) {
-      assert.equal(toSafeRelative(`report${ALM}2024.pdf`, { platform }).ok, false, platform);
+test('toSafeRelative: U+061C ARABIC LETTER MARK is refused like the other bidi controls, in any segment', () => {
+  for (const platform of PLATFORMS) {
+    for (const raw of [`report${ALM}2024.pdf`, `docs${ALM}/a.txt`, `a/${ALM}`, `${ALM}/`]) {
+      const r = toSafeRelative(raw, { platform });
+      assert.equal(r.ok, false, `${platform}: ${show(raw)}`);
+      assert.match(r.reason, /điều khiển/, `${platform}: ${show(raw)}`);
     }
-  },
-);
+  }
+});
 
 // ---- toSafeRelative: traversal, separators, absolute paths ----
 
@@ -323,11 +324,9 @@ test('toSafeRelative: 3000 seeded hostile paths never produce an unsafe rel on a
           flag(platform, raw, r, `resolveInside threw: ${err.message}`);
         }
       }
-      // Re-validating a rel must give it back unchanged (drive-letter and blank rels: see the todo test).
-      if (!/^[a-zA-Z]:/.test(r.rel) && r.rel.trim() !== '') {
-        const again = toSafeRelative(r.rel, { platform });
-        if (!again.ok || again.rel !== r.rel) flag(platform, raw, r, `re-validates to ${show(again)}`);
-      }
+      // Re-validating a rel must give it back unchanged: sync.mjs drops manifest keys that do not.
+      const again = toSafeRelative(r.rel, { platform });
+      if (!again.ok || again.rel !== r.rel || again.isDir) flag(platform, raw, r, `re-validates to ${show(again)}`);
     }
   }
   assert.deepEqual(violations.slice(0, 10), []);
@@ -337,20 +336,25 @@ test('toSafeRelative: 3000 seeded hostile paths never produce an unsafe rel on a
   }
 });
 
-test(
-  'toSafeRelative: an accepted rel is accepted again, unchanged (sync.mjs loadPrevious relies on this)',
-  { todo: 'possible bug: some accepted rels fail re-validation: "/C:/x" -> "C:/x" (absolute), "/ " -> " " (empty)' },
-  () => {
-    for (const platform of PLATFORMS) {
-      for (const raw of ['/C:/notes.txt', './C:/x', '\\c:\\x', '/D:', '/ ', './ /', '/\u00a0', '/\u3000/']) {
-        const first = toSafeRelative(raw, { platform });
-        if (!first.ok) continue; // refusing it outright would also be consistent
-        const again = toSafeRelative(first.rel, { platform });
-        assert.deepEqual({ ok: again.ok, rel: again.rel }, { ok: true, rel: first.rel }, `${platform}: ${show(raw)}`);
-      }
+test('toSafeRelative: an accepted rel is accepted again, unchanged (sync.mjs loadPrevious relies on this)', () => {
+  // The checks see what is left once leading "/" and "./" are gone (and the name is NFC), not the raw text.
+  const absolute = ['/C:/notes.txt', './C:/x', '\\c:\\x', '/D:', '/\u212a:/x' /* KELVIN SIGN: NFC turns it into "K" */];
+  const blank = ['/ ', './ /', '/\u00a0', '/\u3000/', '\\\ufeff'];
+  // Accepted, and given back unchanged: blanks between other segments, NFC-only changes ("a<" + U+0338 is "a≮").
+  const kept = [' /x', 'a/ /b', '/\u00a0x', 'cafe\u0301/\u212a.txt', 'a<\u0338b'];
+  for (const platform of PLATFORMS) {
+    for (const raw of absolute) assert.match(toSafeRelative(raw, { platform }).reason ?? '', /tuyệt đối/, `${platform}: ${show(raw)}`);
+    for (const raw of blank) assert.match(toSafeRelative(raw, { platform }).reason ?? '', /rỗng/, `${platform}: ${show(raw)}`);
+    for (const raw of [...absolute, ...blank, ...kept]) {
+      const first = toSafeRelative(raw, { platform });
+      if (!first.ok) continue; // refusing it outright is consistent too
+      const again = toSafeRelative(first.rel, { platform });
+      assert.deepEqual(again, { ok: true, rel: first.rel, isDir: false }, `${platform}: ${show(raw)}`);
     }
-  },
-);
+  }
+  assert.deepEqual(toSafeRelative('cafe\u0301/\u212a.txt', NIX), { ok: true, rel: 'caf\u00e9/K.txt', isDir: false });
+  assert.deepEqual(toSafeRelative('a<\u0338b', WIN), { ok: true, rel: 'a\u226eb', isDir: false }, 'checked as written: no "<" is left');
+});
 
 // ---- globToRegExp / makeFilter ----
 
@@ -442,15 +446,14 @@ test('makeFilter: includes are OR-ed, an exclude always wins, rooted and folder 
   assert.equal(makeFilter(null, null), null);
 });
 
-test(
-  'globToRegExp: a glob typed in NFD (e.g. pasted from macOS Finder) matches the NFC names toSafeRelative produces',
-  { todo: 'possible bug: globToRegExp does not NFC-normalize the glob, while every rel it is matched against is NFC' },
-  () => {
-    const rel = toSafeRelative('Hi\u0300nh a\u0309nh/logo.png', NIX).rel; // NFD in, NFC out
-    assert.equal(rel, 'H\u00ecnh \u1ea3nh/logo.png');
-    assert.equal(makeFilter(['Hi\u0300nh a\u0309nh/**'], [])(rel), true);
-  },
-);
+test('globToRegExp: a glob typed in NFD (e.g. pasted from macOS Finder) matches the NFC names toSafeRelative produces', () => {
+  const rel = toSafeRelative('Hi\u0300nh a\u0309nh/logo.png', NIX).rel; // NFD in, NFC out
+  assert.equal(rel, 'H\u00ecnh \u1ea3nh/logo.png');
+  assert.equal(makeFilter(['Hi\u0300nh a\u0309nh/**'], [])(rel), true);
+  assert.equal(makeFilter([], ['*a\u0309nh'])(rel), false, 'an NFD exclude applies too');
+  assert.ok(matches('/Hi\u0300nh ?nh/logo.png', rel), '"?" is one character of the NFC name, "\u1ea3" included');
+  assert.ok(matches('H\u00ecnh \u1ea3nh/**', rel), 'an NFC glob still matches');
+});
 
 // ---- planEntries ----
 
@@ -461,6 +464,7 @@ test('planEntries: unsafe and malformed entries land in skipped with a reason, t
   const plan = planEntries(
     [
       { path: 'evil\u202egnp.exe' },
+      { path: `evil${ALM}2.exe` },
       { path: '\u001b[2Jx' },
       { path: '../../etc/passwd' },
       { path: '.git/hooks/pre-commit' },
@@ -474,7 +478,7 @@ test('planEntries: unsafe and malformed entries land in skipped with a reason, t
     NIX,
   );
   assert.deepEqual(rels(plan), ['ok.txt']);
-  assert.equal(plan.skipped.length, 9);
+  assert.equal(plan.skipped.length, 10);
   for (const s of plan.skipped) {
     assert.equal(typeof s.reason, 'string');
     assert.ok(s.reason.length > 0);
@@ -482,6 +486,7 @@ test('planEntries: unsafe and malformed entries land in skipped with a reason, t
   }
   const paths = plan.skipped.map((s) => s.path);
   assert.ok(paths.includes('evil\\u202egnp.exe'), show(paths));
+  assert.ok(paths.includes('evil\\u061c2.exe'), show(paths));
   assert.ok(paths.includes('\\u001b[2Jx'), show(paths));
   assert.ok(paths.includes('42'));
   assert.equal(paths.filter((p) => p === '').length, 2, 'null and {} are reported with an empty path');
@@ -489,6 +494,17 @@ test('planEntries: unsafe and malformed entries land in skipped with a reason, t
   for (const notAList of [null, undefined, 'x', { path: 'x' }]) {
     assert.deepEqual(planEntries(notAList, NIX), { files: [], dirs: [], skipped: [] });
   }
+});
+
+test('clean (shows the skipped paths): escapes exactly the C0/C1 controls and the Bidi_Control characters, U+061C included', () => {
+  const wrong = [];
+  for (let cp = 0; cp <= 0xffff; cp += 1) {
+    const ch = String.fromCharCode(cp);
+    const expected = CONTROL_OR_BIDI.test(ch) ? `\\u${cp.toString(16).padStart(4, '0')}` : ch;
+    if (clean(`a${ch}b`) !== `a${expected}b`) wrong.push(hex(cp));
+  }
+  assert.deepEqual(wrong.slice(0, 20), [], 'wrongly escaped or left as is');
+  assert.equal(clean(`report${ALM}2024.pdf`), 'report\\u061c2024.pdf');
 });
 
 test('planEntries win32: names Windows cannot hold are skipped there and kept on Linux', () => {
@@ -519,15 +535,33 @@ test('planEntries: case-only duplicates are dropped on win32 and darwin, kept on
   assert.deepEqual(nix.skipped, []);
 });
 
-test(
-  'planEntries: a second remote file whose name differs only in Unicode normalization is reported, not dropped silently',
-  { todo: 'possible bug: planEntries treats an NFC/NFD pair as one listing entry and drops the 2nd file without a skipped entry' },
-  () => {
-    const plan = planEntries(entries('caf\u00e9.txt', 'cafe\u0301.txt'), NIX);
-    assert.equal(plan.files.length, 1, 'both map to the same local file, so only one can be written');
-    assert.equal(plan.skipped.length, 1, 'the other one must be reported to the user');
-  },
-);
+test('planEntries: a second remote file whose name differs only in Unicode normalization is reported, not dropped silently', () => {
+  for (const platform of PLATFORMS) {
+    // The same entry listed twice is still dropped silently; a twin spelled with an extra "./" is still a twin.
+    const list = entries('caf\u00e9.txt', 'cafe\u0301.txt', 'caf\u00e9.txt', 'docs/Hi\u0300nh.png', './docs/H\u00ecnh.png');
+    const plan = planEntries(list, { platform });
+    assert.deepEqual(rels(plan), ['caf\u00e9.txt', 'docs/H\u00ecnh.png'], `${platform}: both map to the same local file, so only one can be written`);
+    assert.deepEqual(
+      plan.files.map((f) => f.item.path),
+      ['caf\u00e9.txt', 'docs/Hi\u0300nh.png'],
+      `${platform}: the first one listed is kept`,
+    );
+    assert.deepEqual(
+      plan.skipped.map((s) => s.path),
+      ['cafe\u0301.txt', './docs/H\u00ecnh.png'],
+      `${platform}: the other one is reported to the user`,
+    );
+    assert.match(plan.skipped[0].reason, /"caf\u00e9\.txt".*Unicode NFC\/NFD/, platform);
+    assert.match(plan.skipped[1].reason, /"docs\/H\u00ecnh\.png".*Unicode NFC\/NFD/, platform);
+  }
+  const reversed = planEntries(entries('cafe\u0301.txt', 'caf\u00e9.txt'), NIX);
+  assert.deepEqual(rels(reversed), ['caf\u00e9.txt'], 'the rel is NFC whichever spelling comes first');
+  assert.equal(reversed.files[0].item.path, 'cafe\u0301.txt');
+  assert.deepEqual(
+    reversed.skipped.map((s) => s.path),
+    ['caf\u00e9.txt'],
+  );
+});
 
 test('planEntries: a file that collides with a folder is dropped in either order, at any depth, case-insensitively on win32/darwin', () => {
   const deep = planEntries(entries('a/b/c/d.txt', 'a/b'), NIX);

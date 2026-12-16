@@ -1,4 +1,5 @@
-// What cloning and pulling mean, without any printing: shared by the command line and the web UI.
+// What cloning and pulling mean, shared by the command line and the web UI. Nothing here prints,
+// except the progress bar syncProject draws on stderr unless showProgress is false.
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { settings, VERSION } from './config.mjs';
@@ -6,10 +7,11 @@ import { NewzenApi } from './api.mjs';
 import { resolveToken, isExpired, refreshFromCookies } from './auth.mjs';
 import { makeFilter, planEntries, safeDirName } from './paths.mjs';
 import { extOf } from './content.mjs';
-import { syncProject, readProject, writeProject, metaFiles, readJson } from './sync.mjs';
-import { initRepo, commitAll, commitPaths, isRepoRoot } from './git.mjs';
+import { syncProject, readProject, writeProject } from './sync.mjs';
+import { initRepo, commitAll, commitPaths, hasCommits } from './git.mjs';
 import { loadPrefs, savePrefs } from './prefs.mjs';
 import { clean } from './ui.mjs';
+import { UsageError } from './errors.mjs';
 
 /** Name to show for the user object of /me ({username, email, user_profile:{firstname, lastname}}). */
 export function displayName(user) {
@@ -49,8 +51,10 @@ export async function fetchProject(api, projectId) {
 /**
  * An API client for the current login: --token, then NEWZEN_TOKEN, then the saved login (renewed
  * from the saved browser session when it has expired). Returns { api, auth } or null.
+ * `loginHint` ends the message of an UNAUTHORIZED error for the saved login: the command line passes
+ * its own command; without one the message names no way to log in again (the UI words its own).
  */
-export async function connect({ flagToken } = {}) {
+export async function connect({ flagToken, loginHint = '' } = {}) {
   const s = settings();
   let auth = await resolveToken({ flagToken, authFile: s.authFile });
   if (auth?.stored && isExpired(auth.token)) {
@@ -63,7 +67,7 @@ export async function connect({ flagToken } = {}) {
       ? 'Token truyền bằng --token bị từ chối.'
       : auth.source === 'NEWZEN_TOKEN'
         ? 'Token trong biến môi trường NEWZEN_TOKEN bị từ chối — xoá hoặc cập nhật biến này (nó được dùng trước token đã lưu).'
-        : 'Chạy lại: newzen login';
+        : loginHint;
   const api = new NewzenApi({
     token: auth.token,
     apiUrl: s.apiUrl,
@@ -152,14 +156,24 @@ export function summarizeListing(items) {
 /**
  * Include patterns for a choice of top-level entries (folders and root files), or [] for "everything".
  * A leading "/" anchors a root file, so picking index.html does not also pick pages/index.html.
+ * "/name" matches a folder itself as well as everything in it, so a picked empty folder is created too.
+ * globToRegExp trims a pattern, so "/name" would lose the space a name ends in (a no-break space is a
+ * valid last character even on Windows) and pick the folder without it: such a folder keeps "/name/**",
+ * which picks everything in it, though not the folder itself when it is empty.
+ * A pick that names none of the entries (all gone from the web since the preview) is refused: [] would
+ * download the whole project.
  */
 export function selectionToInclude(top, chosen) {
   const picked = new Set(chosen);
+  const entries = top.filter((entry) => picked.has(entry.name));
+  if (picked.size && !entries.length) {
+    throw new UsageError('Các mục bạn chọn không còn trên web. Bấm “Xem project” để tải lại danh sách.');
+  }
   if (top.every((entry) => picked.has(entry.name))) return [];
-  return top.filter((entry) => picked.has(entry.name)).map((entry) => (entry.type === 'dir' ? `/${entry.name}/**` : `/${entry.name}`));
+  return entries.map((entry) => (entry.type === 'dir' && entry.name !== entry.name.trimEnd() ? `/${entry.name}/**` : `/${entry.name}`));
 }
 
-/** Clones a project into `dir`. Returns { result, git, meta, info }. Prints nothing. */
+/** Clones a project into `dir`. Returns { result, git, meta, info }. Prints only the progress bar. */
 export async function runClone({
   api,
   target,
@@ -225,7 +239,7 @@ export async function runClone({
   return { result, git: gitResult, meta, info };
 }
 
-/** Pulls web changes into an existing clone. Returns { result, git, filters }. Prints nothing. */
+/** Pulls web changes into an existing clone. Returns { result, git, filters }. Prints only the progress bar. */
 export async function runPull({
   api,
   dir,
@@ -267,9 +281,11 @@ export async function runPull({
 
   let gitResult = null;
   if (!dryRun && !result.unauthorized && !result.aborted) {
-    const manifest = await readJson(metaFiles(root).manifest).catch(() => null);
-    if (meta.git && manifest?.complete && !isRepoRoot(root)) {
+    if (meta.git && !hasCommits(root)) {
       // The clone stopped before its first commit: finish what it started.
+      // runClone makes the repository before it downloads, so the repository is there, with no commit yet.
+      // This pull finished the download, so it makes the clone's commit of every file, as runClone does
+      // once its download ends: also when some files failed (a later pull retries them).
       gitResult = await commitAll(root, `chore: clone NewZenSite project ${meta.projectId}${meta.name ? ` (${meta.name})` : ''}`);
     } else if (commit) {
       const changed = [...result.added, ...result.updated, ...result.deleted];
@@ -291,7 +307,8 @@ export async function rememberRecent({ projectId, name, domain, dir }) {
   try {
     const prefs = await loadPrefs();
     const key = (p) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
-    const list = (Array.isArray(prefs.recent) ? prefs.recent : []).filter((entry) => entry?.dir && key(entry.dir) !== key(dir));
+    // An entry whose dir is not a string (a hand-edited config.json) is dropped, as listRecent skips it.
+    const list = (Array.isArray(prefs.recent) ? prefs.recent : []).filter((entry) => typeof entry?.dir === 'string' && entry.dir && key(entry.dir) !== key(dir));
     list.unshift({ projectId, name: name ?? null, domain: domain ?? null, dir: path.resolve(dir), at: new Date().toISOString() });
     await savePrefs({ recent: list.slice(0, 12), cloneRoot: path.dirname(path.resolve(dir)) });
   } catch {}
@@ -321,6 +338,6 @@ export async function listRecent() {
 export async function forgetRecent(dir) {
   const prefs = await loadPrefs();
   const key = (p) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
-  const list = (Array.isArray(prefs.recent) ? prefs.recent : []).filter((entry) => entry?.dir && key(entry.dir) !== key(dir));
+  const list = (Array.isArray(prefs.recent) ? prefs.recent : []).filter((entry) => typeof entry?.dir === 'string' && entry.dir && key(entry.dir) !== key(dir));
   await savePrefs({ recent: list });
 }

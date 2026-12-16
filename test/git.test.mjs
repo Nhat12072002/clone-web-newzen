@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { hasGit, initRepo, isRepoRoot, commitAll, commitPaths } from '../src/git.mjs';
+import { hasGit, initRepo, isRepoRoot, hasCommits, commitAll, commitPaths } from '../src/git.mjs';
 import { findOnPath } from '../src/exec.mjs';
 import { caseInsensitive } from '../src/paths.mjs';
 import { tmpDir, writeFileDeep, readIfExists } from './helpers/util.mjs';
@@ -169,6 +169,7 @@ test('without git on PATH: hasGit() is false and every call says so, leaving the
     const fresh = await import(new URL('../src/git.mjs?without-git', import.meta.url).href);
     assert.equal(fresh.hasGit(), false);
     assert.equal(fresh.isRepoRoot(dir), false);
+    assert.equal(fresh.hasCommits(dir), false);
     assert.deepEqual(await fresh.initRepo(dir), NOT_FOUND);
     assert.deepEqual(await fresh.commitAll(dir, 'chore: clone'), NOT_FOUND);
     assert.deepEqual(await fresh.commitPaths(dir, ['index.html'], 'chore: pull'), NOT_FOUND);
@@ -288,23 +289,65 @@ test('isRepoRoot: true only for the top folder of a work tree', { skip: NO_GIT }
   assert.equal(isRepoRoot(path.join(root, 'missing')), false, 'does not exist');
 });
 
-test(
-  'isRepoRoot: a .git folder or a bare repository is not the top of a work tree',
-  {
-    skip: NO_GIT,
-    todo: 'possible bug: repoState() takes the empty output of rev-parse --show-cdup outside a work tree (.git folder, bare repo) for a work-tree top',
-  },
-  async (t) => {
-    const { root } = sandbox(t);
-    const repo = userRepo(path.join(root, 'repo'));
-    const bare = path.join(root, 'bare.git');
-    fs.mkdirSync(bare);
-    run(bare, ['init', '-q', '--bare']);
+/** A user repository and a bare one, each with an empty folder made inside its git folder. */
+function gitFolders(root) {
+  const repo = userRepo(path.join(root, 'repo'));
+  const bare = path.join(root, 'bare.git');
+  fs.mkdirSync(bare);
+  run(bare, ['init', '-q', '--bare']);
+  fs.mkdirSync(path.join(repo, '.git', 'site'));
+  fs.mkdirSync(path.join(bare, 'site'));
+  return { repo, bare };
+}
 
-    assert.equal(isRepoRoot(path.join(repo, '.git')), false, 'the .git folder');
-    assert.equal(isRepoRoot(bare), false, 'a bare repository');
-  },
-);
+test('isRepoRoot: a .git folder or a bare repository is not the top of a work tree', { skip: NO_GIT }, async (t) => {
+  const { root } = sandbox(t);
+  const { repo, bare } = gitFolders(root);
+
+  // Outside a work tree, rev-parse --show-cdup succeeds with an empty output, as at the top of one.
+  assert.equal(isRepoRoot(path.join(repo, '.git')), false, 'the .git folder');
+  assert.equal(isRepoRoot(path.join(repo, '.git', 'site')), false, 'a folder inside the .git folder');
+  assert.equal(isRepoRoot(bare), false, 'a bare repository');
+  assert.equal(isRepoRoot(path.join(bare, 'site')), false, 'a folder inside a bare repository');
+  assert.equal(isRepoRoot(repo), true, 'the work tree itself still is');
+});
+
+test('initRepo / commitAll / commitPaths: refuse a .git folder, a bare repository and a folder inside one', { skip: NO_GIT }, async (t) => {
+  const { root } = sandbox(t);
+  const { repo, bare } = gitFolders(root);
+  const excludeFiles = [path.join(repo, '.git', 'info', 'exclude'), path.join(bare, 'info', 'exclude')];
+  const excludesBefore = excludeFiles.map(readIfExists);
+
+  for (const dir of [path.join(repo, '.git'), path.join(repo, '.git', 'site'), bare, path.join(bare, 'site')]) {
+    const refused = await initRepo(dir);
+    assert.equal(refused.ok, false, `initRepo must not claim success in ${dir}`);
+    assert.match(refused.reason, /git repo khác/);
+    assert.deepEqual(await commitAll(dir, 'chore: clone'), refused);
+    const p = await commitPaths(dir, ['index.html'], 'chore: pull');
+    assert.equal(p.ok, false);
+    assert.match(p.reason, /chưa phải git repo/);
+  }
+  assert.deepEqual(excludeFiles.map(readIfExists), excludesBefore, 'no exclude file gets the .newzen/ line');
+  assert.equal(fs.existsSync(path.join(repo, '.git', 'site', '.git')), false, 'no repository inside the .git folder');
+  assert.equal(fs.existsSync(path.join(bare, 'site', '.git')), false, 'no repository inside the bare one');
+  assert.equal(hasCommit(repo), false);
+  assert.equal(hasCommit(bare), false);
+});
+
+// ---- hasCommits ----
+
+test('hasCommits: false for a folder that is not a repository and for a new one, true once it has a commit', { skip: NO_GIT }, async (t) => {
+  const { root } = sandbox(t);
+  const dir = path.join(root, 'site');
+  put(dir, 'index.html', '<h1>Home</h1>');
+
+  assert.equal(hasCommits(dir), false, 'not a repository');
+  assert.equal(hasCommits(path.join(root, 'missing')), false, 'does not exist');
+  assert.deepEqual(await initRepo(dir), { ok: true, created: true });
+  assert.equal(hasCommits(dir), false, 'what a clone leaves when it stops before its first commit');
+  assert.equal((await commitAll(dir, 'chore: clone')).committed, true);
+  assert.equal(hasCommits(dir), true);
+});
 
 // ---- commitAll ----
 

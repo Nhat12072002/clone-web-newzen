@@ -34,6 +34,18 @@ export function sameContent(a, b) {
   return Boolean(a.lf && b.lf && a.lf === b.lf);
 }
 
+/**
+ * Whether the local file (a fingerprint) is still the version a reported conflict recorded:
+ * `conflict.local` is its sha256 and `conflict.localLf` its LF hash, compared like sameContent(),
+ * so git rewriting the file with CRLF is not taken for a merge. Manifests written before
+ * `localLf` existed hold only the raw hash: a file that had LF endings then still matches it
+ * through the LF hash of the file as it is now.
+ */
+function unchangedSinceConflict(local, conflict) {
+  if (sameContent(local, { sha256: conflict.local, lf: conflict.localLf })) return true;
+  return Boolean(local.lf && conflict.localLf === undefined && local.lf === conflict.local);
+}
+
 export function metaFiles(dir) {
   const base = path.join(path.resolve(dir), META_DIR);
   return {
@@ -221,11 +233,18 @@ const sortKeys = (object) => Object.fromEntries(Object.entries(object).sort(([a]
  *   - only you changed it         → keep yours (also when you deleted it)
  *   - both changed (or no record) → conflict: keep yours, save the web copy to .newzen/conflicts/.
  *                                   Once you edit the file (merge) or delete that copy, the next
- *                                   pull counts the conflict as resolved.
+ *                                   pull counts the conflict as resolved. A rewrite that only
+ *                                   changes line endings (git and CRLF) is not an edit.
  *   - removed on the web          → delete locally, unless you modified it
- *   With `force`, the web wins every conflict; your version is first copied to .newzen/backup/.
- *   An empty listing, or one that would delete more than half of the tracked files, stops the
- *   run unless `allowMassDelete` is set — `force` alone never deletes in bulk.
+ *   With `force`, the web wins every conflict that is still open, a file you deleted comes back,
+ *   and a file removed on the web is deleted even if you modified it; your version is first
+ *   copied to .newzen/backup/. A conflict you resolved since it was reported stays resolved and
+ *   keeps your version, as without `force`.
+ *   Unless `allowMassDelete` is set (`force` alone never deletes in bulk), an empty listing stops
+ *   the run, and a pull that would delete more than ten files and more than half of the tracked
+ *   ones keeps them. The empty listing throws an error with code EMPTY_LISTING; the bulk deletion
+ *   is skipped, with a warning and `result.massDelete` (code MASS_DELETE). Their messages name no
+ *   way to allow it: the command line and the UI each add their own (a flag, an option).
  *
  * Never sends anything but GET requests; nothing on the web is changed.
  * `onEvent` receives {type:'start'|'file'|'deleted'|'done', ...} for live progress displays.
@@ -284,14 +303,17 @@ export async function syncProject({
     bytes: 0,
     aborted: false,
     unauthorized: null,
+    /** Set when the mass-delete guard kept the files: { code: 'MASS_DELETE', vanished, tracked, warning }. */
+    massDelete: null,
     durationMs: 0,
   };
 
   const tracked = Object.keys(previous).filter(inScope).length;
   if (mode === 'pull' && tracked > 0 && plan.files.length === 0 && !allowMassDelete) {
-    throw new Error(
-      'Web trả về danh sách file rỗng — dừng lại để không xoá nhầm file ở máy. Kiểm tra lại project; nếu đúng là web đã xoá hết file, chạy lại với --allow-mass-delete.',
-    );
+    throw Object.assign(new Error('Web trả về danh sách file rỗng — dừng lại để không xoá nhầm file ở máy. Kiểm tra lại project trên web.'), {
+      code: 'EMPTY_LISTING',
+      tracked,
+    });
   }
 
   if (!dryRun) await fs.mkdir(root, { recursive: true });
@@ -333,9 +355,10 @@ export async function syncProject({
     }
     if (removals.length > MASS_DELETE_MIN && removals.length > tracked / 2 && !allowMassDelete) {
       for (const [rel, info] of removals) next[rel] = info;
-      result.warnings.push(
-        `${removals.length}/${tracked} file đã biến mất khỏi web — không xoá ở máy cho an toàn. Nếu đúng là đã xoá trên web, chạy lại với --allow-mass-delete.`,
-      );
+      const warning = `${removals.length}/${tracked} file đã biến mất khỏi web — không xoá ở máy cho an toàn.`;
+      result.warnings.push(warning);
+      // `warning` lets a front end find this entry among the warnings and add how to allow it.
+      result.massDelete = { code: 'MASS_DELETE', vanished: removals.length, tracked, warning };
       removals.length = 0;
     }
     for (const [rel, info] of removals) {
@@ -418,26 +441,27 @@ export async function syncProject({
           } else if (base && sameContent(entry, base)) {
             status = 'keptLocal';
             next[rel] = base;
+          } else if (
+            base?.conflict &&
+            sameContent(entry, base.conflict.web) &&
+            (!unchangedSinceConflict(local, base.conflict) || !(await exists(conflictCopy)))
+          ) {
+            // The web has not changed since the conflict was reported, and you have since edited the
+            // file or deleted the copy: the conflict is resolved, your version stays. Checked before
+            // `force`, which only settles the conflicts that are still open.
+            status = 'resolved';
+            next[rel] = entry;
+            if (!dryRun) await fs.rm(conflictCopy, { force: true }).catch(() => {});
           } else if (force) {
             await backup(rel, abs);
             await write(abs, bytes);
             status = 'updated';
             next[rel] = entry;
-          } else if (
-            base?.conflict &&
-            sameContent(entry, base.conflict.web) &&
-            (local.sha256 !== base.conflict.local || !(await exists(conflictCopy)))
-          ) {
-            // The web has not changed since the conflict was reported, and you have since edited the
-            // file or deleted the copy: the conflict is resolved, your version stays.
-            status = 'resolved';
-            next[rel] = entry;
-            if (!dryRun) await fs.rm(conflictCopy, { force: true }).catch(() => {});
           } else {
             if (!dryRun) await writeAtomic(conflictCopy, bytes);
             status = 'conflict';
             const { conflict, ...plainBase } = base ?? {};
-            next[rel] = { ...plainBase, conflict: { web: entry, local: local.sha256 } };
+            next[rel] = { ...plainBase, conflict: { web: entry, local: local.sha256, localLf: local.lf } };
           }
         } catch (err) {
           if (err?.code === 'UNAUTHORIZED') {

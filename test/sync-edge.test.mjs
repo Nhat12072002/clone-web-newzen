@@ -159,22 +159,63 @@ test('pull --force: an edited file the web deleted is backed up, then deleted; e
   assert.equal(fs.readFileSync(path.join(backupRoot, second, 'a.txt'), 'utf8'), 'a mine again');
 });
 
-test(
-  'pull --force: a conflict you merged since it was reported is not overwritten',
-  { todo: 'possible bug: the force branch (src/sync.mjs:421) runs before the resolved check (src/sync.mjs:426), so --force replaces a finished merge' },
-  async (t) => {
-    const dir = makeClone(t, { base: { 'a.txt': 'base' }, local: { 'a.txt': 'mine' } });
-    const api = fakeContentApi({ content: { 'a.txt': 'web' } });
-    assert.deepEqual((await pull({ api, dir, items: items('a.txt') })).conflicts, ['a.txt']);
-    fs.writeFileSync(abs(dir, 'a.txt'), 'mine + web'); // merged by hand; the web has not changed since
-    // A plain pull now reports "resolved" and keeps the merge. --force (taken to settle other
-    // conflicts) should see the same resolution instead of replacing the merge with the web copy.
-    const r = await pull({ api, dir, force: true, items: items('a.txt') });
-    assert.deepEqual(r.resolved, ['a.txt']);
-    assert.deepEqual(r.backedUp, []);
-    assert.equal(readText(dir, 'a.txt'), 'mine + web');
-  },
-);
+test('pull --force: a conflict you merged since it was reported is not overwritten', async (t) => {
+  const dir = makeClone(t, { base: { 'a.txt': 'base' }, local: { 'a.txt': 'mine' } });
+  const api = fakeContentApi({ content: { 'a.txt': 'web' } });
+  assert.deepEqual((await pull({ api, dir, items: items('a.txt') })).conflicts, ['a.txt']);
+  fs.writeFileSync(abs(dir, 'a.txt'), 'mine + web'); // merged by hand; the web has not changed since
+  // A plain pull now reports "resolved" and keeps the merge. --force (taken to settle other
+  // conflicts) should see the same resolution instead of replacing the merge with the web copy.
+  const r = await pull({ api, dir, force: true, items: items('a.txt') });
+  assert.deepEqual(r.resolved, ['a.txt']);
+  assert.deepEqual(r.backedUp, []);
+  assert.deepEqual(r.updated, []);
+  assert.equal(readText(dir, 'a.txt'), 'mine + web');
+  assert.equal(exists(metaFiles(dir).backup), false, 'nothing was overwritten, so nothing is backed up');
+  assert.equal(exists(path.join(metaFiles(dir).conflicts, 'a.txt')), false, 'the web copy is cleared, as without force');
+  const entry = readManifest(dir).files['a.txt'];
+  assert.equal(entry.sha256, hashOf('web'), 'the web version you merged becomes the base');
+  assert.equal('conflict' in entry, false);
+});
+
+test('pull --force: the web wins only the conflicts still open; one settled by a merge or by deleting the copy stays settled', async (t) => {
+  const names = ['merged.txt', 'kept.txt', 'open.txt', 'moved.txt'];
+  const dir = makeClone(t, {
+    base: Object.fromEntries(names.map((name) => [name, `${name} base`])),
+    local: Object.fromEntries(names.map((name) => [name, `${name} mine`])),
+  });
+  const content = Object.fromEntries(names.map((name) => [name, `${name} web`]));
+  const api = fakeContentApi({ content });
+  const list = items(...names);
+  const copies = metaFiles(dir).conflicts;
+  assert.deepEqual(sorted((await pull({ api, dir, items: list })).conflicts), sorted(names));
+
+  fs.writeFileSync(abs(dir, 'merged.txt'), 'merged.txt mine + web'); // merged by hand
+  fs.rmSync(path.join(copies, 'kept.txt')); // "keep mine"
+  fs.rmSync(path.join(copies, 'moved.txt')); // "keep mine" as well, but the web changes again before the next pull
+  content['moved.txt'] = 'moved.txt web 2';
+  // open.txt: nothing done about it.
+
+  const r = await pull({ api, dir, force: true, items: list });
+  assert.deepEqual(sorted(r.resolved), ['kept.txt', 'merged.txt']);
+  assert.deepEqual(sorted(r.updated), ['moved.txt', 'open.txt']);
+  assert.deepEqual(sorted(r.backedUp), ['moved.txt', 'open.txt'], 'only what force overwrites is backed up');
+  assert.deepEqual(r.conflicts, []);
+  assert.equal(readText(dir, 'merged.txt'), 'merged.txt mine + web');
+  assert.equal(readText(dir, 'kept.txt'), 'kept.txt mine');
+  assert.equal(readText(dir, 'open.txt'), 'open.txt web');
+  assert.equal(readText(dir, 'moved.txt'), 'moved.txt web 2', 'deleting the copy only settled the web version you saw');
+  const files = readManifest(dir).files;
+  for (const name of names) assert.equal('conflict' in files[name], false, name);
+  assert.equal(files['merged.txt'].sha256, hashOf('merged.txt web'));
+  assert.equal(files['kept.txt'].sha256, hashOf('kept.txt web'));
+
+  // Settled files are your edits from now on: a further forced pull leaves them alone.
+  const again = await pull({ api, dir, force: true, items: list });
+  assert.deepEqual(sorted(again.keptLocal), ['kept.txt', 'merged.txt']);
+  assert.deepEqual(sorted(again.unchanged), ['moved.txt', 'open.txt']);
+  assert.deepEqual(again.backedUp, []);
+});
 
 // ---- mass-delete guard ----
 
@@ -187,9 +228,15 @@ test('mass-delete guard: an empty listing from the server is refused, even with 
   const before = snapshot(dir);
 
   // Nothing at all, or only folders: either way not one file is left on the web.
+  // The error has a code of its own, and its message names no flag: each front end adds how to allow it.
   for (const listing of [[], items('assets/', 'b/')]) {
     config.items = listing;
-    await assert.rejects(pull({ api, dir, force: true }), /rỗng[\s\S]*--allow-mass-delete/);
+    await assert.rejects(pull({ api, dir, force: true }), (err) => {
+      assert.equal(err.code, 'EMPTY_LISTING');
+      assert.equal(err.tracked, 2);
+      assert.equal(err.message, 'Web trả về danh sách file rỗng — dừng lại để không xoá nhầm file ở máy. Kiểm tra lại project trên web.');
+      return true;
+    });
   }
   assert.deepEqual(snapshot(dir), before, 'no file deleted, manifest untouched, no lock or temp folder left behind');
   assert.equal(server.requestsFor(READ).length, 0, 'stopped before downloading anything');
@@ -234,12 +281,16 @@ test('mass-delete guard: blocks only when more than 10 AND more than half of the
     const manifest = readManifest(dir).files;
     if (blocked) {
       assert.deepEqual(r.deleted, [], label);
-      assert.ok(r.warnings.some((w) => w.includes(`${label} file đã biến mất`)), `${label}: ${r.warnings.join(' | ')}`);
+      // A warning that names no flag, and the code that lets each front end add how to allow it.
+      const warning = `${label} file đã biến mất khỏi web — không xoá ở máy cho an toàn.`;
+      assert.deepEqual(r.warnings, [warning], label);
+      assert.deepEqual(r.massDelete, { code: 'MASS_DELETE', vanished, tracked, warning }, label);
       assert.ok(gone.every((name) => readText(dir, name) !== null), `${label}: files stay on disk`);
       assert.ok(gone.every((name) => name in manifest), `${label}: files stay tracked`);
     } else {
       assert.deepEqual(sorted(r.deleted), gone, label);
       assert.deepEqual(r.warnings, [], label);
+      assert.equal(r.massDelete, null, label);
       assert.ok(gone.every((name) => readText(dir, name) === null && !(name in manifest)), `${label}: files deleted and forgotten`);
     }
   }
@@ -259,6 +310,7 @@ test('mass-delete guard: force alone does not bypass it; allowMassDelete does an
   assert.deepEqual(r2.keptDeleted, [gone[0]]);
   assert.equal(readText(dir, gone[0]), 'my edit');
   assert.deepEqual(r2.warnings, []);
+  assert.equal(r2.massDelete, null);
 });
 
 test('mass-delete guard: "more than half" is counted against the tracked files in scope of the filter', async (t) => {
@@ -371,22 +423,82 @@ test('conflict memory: a further web change before you resolve refreshes the cop
   assert.equal(entry.conflict.web.sha256, hashOf('web 2'));
 });
 
-test(
-  'conflict memory: git rewriting the conflicted file with CRLF is not a resolution',
-  { todo: 'possible bug: conflict.local holds the raw sha256 (src/sync.mjs:440) and is compared raw (src/sync.mjs:429), so a CRLF-only rewrite counts as a merge and the web change is dropped' },
-  async (t) => {
-    const dir = makeClone(t, { base: { 'a.txt': 'base 1\nbase 2\n' }, local: { 'a.txt': 'mine 1\nmine 2\n' } });
-    const api = fakeContentApi({ content: { 'a.txt': 'web 1\nweb 2\n' } });
-    const copy = path.join(metaFiles(dir).conflicts, 'a.txt');
-    assert.deepEqual((await pull({ api, dir, items: items('a.txt') })).conflicts, ['a.txt']);
+test('conflict memory: git rewriting the conflicted file with CRLF is not a resolution', async (t) => {
+  const dir = makeClone(t, { base: { 'a.txt': 'base 1\nbase 2\n' }, local: { 'a.txt': 'mine 1\nmine 2\n' } });
+  const api = fakeContentApi({ content: { 'a.txt': 'web 1\nweb 2\n' } });
+  const copy = path.join(metaFiles(dir).conflicts, 'a.txt');
+  assert.deepEqual((await pull({ api, dir, items: items('a.txt') })).conflicts, ['a.txt']);
+  assert.equal(readManifest(dir).files['a.txt'].conflict.localLf, hashOf('mine 1\nmine 2\n'), 'the conflict records the LF hash of your version');
 
-    fs.writeFileSync(abs(dir, 'a.txt'), 'mine 1\r\nmine 2\r\n'); // a core.autocrlf checkout: same text, nobody merged
-    const r = await pull({ api, dir, items: items('a.txt') });
-    assert.deepEqual(r.resolved, [], 'a line-ending rewrite is not a merge');
-    assert.deepEqual(r.conflicts, ['a.txt']);
-    assert.equal(readIfExists(copy)?.toString('utf8'), 'web 1\nweb 2\n', 'the web copy must survive');
-  },
-);
+  fs.writeFileSync(abs(dir, 'a.txt'), 'mine 1\r\nmine 2\r\n'); // a core.autocrlf checkout: same text, nobody merged
+  const r = await pull({ api, dir, items: items('a.txt') });
+  assert.deepEqual(r.resolved, [], 'a line-ending rewrite is not a merge');
+  assert.deepEqual(r.conflicts, ['a.txt']);
+  assert.equal(readIfExists(copy)?.toString('utf8'), 'web 1\nweb 2\n', 'the web copy must survive');
+  assert.equal(readText(dir, 'a.txt'), 'mine 1\r\nmine 2\r\n', 'your file is left as git wrote it');
+  const entry = readManifest(dir).files['a.txt'];
+  assert.equal(entry.sha256, hashOf('base 1\nbase 2\n'), 'the base does not move to the web version');
+  assert.equal(entry.conflict.web.sha256, hashOf('web 1\nweb 2\n'));
+});
+
+test('conflict memory: reported while your file had CRLF endings, a rewrite with LF is no merge either; a real edit is', async (t) => {
+  const dir = makeClone(t, { base: { 'a.txt': 'base\n' }, local: { 'a.txt': 'mine 1\r\nmine 2\r\n' } });
+  const api = fakeContentApi({ content: { 'a.txt': 'web 1\nweb 2\n' } });
+  const copy = path.join(metaFiles(dir).conflicts, 'a.txt');
+  assert.deepEqual((await pull({ api, dir, items: items('a.txt') })).conflicts, ['a.txt']);
+
+  fs.writeFileSync(abs(dir, 'a.txt'), 'mine 1\nmine 2\n'); // core.autocrlf switched off, or an editor saving LF
+  let r = await pull({ api, dir, items: items('a.txt') });
+  assert.deepEqual(r.resolved, []);
+  assert.deepEqual(r.conflicts, ['a.txt']);
+  assert.equal(readIfExists(copy)?.toString('utf8'), 'web 1\nweb 2\n');
+
+  fs.writeFileSync(abs(dir, 'a.txt'), 'mine 1\r\nweb 2\r\n'); // merged, with CRLF endings again
+  r = await pull({ api, dir, items: items('a.txt') });
+  assert.deepEqual(r.resolved, ['a.txt'], 'a real edit still counts as a merge, whatever its line endings');
+  assert.deepEqual(r.conflicts, []);
+  assert.equal(exists(copy), false);
+  assert.equal(readText(dir, 'a.txt'), 'mine 1\r\nweb 2\r\n');
+});
+
+test('conflict memory: an older manifest (raw hash of your version only) still ignores a CRLF rewrite and still sees a merge', async (t) => {
+  const web = { 'crlf.txt': 'web 1\nweb 2\n', 'merged.txt': 'web 3\n' };
+  const dir = tmpDir(t);
+  setupClone(dir, {
+    files: {
+      'crlf.txt': 'mine 1\r\nmine 2\r\n', // reported with LF endings, checked out again by git with CRLF
+      'merged.txt': 'mine 3 + web 3\n',
+      '.newzen/conflicts/crlf.txt': web['crlf.txt'],
+      '.newzen/conflicts/merged.txt': web['merged.txt'],
+    },
+    manifest: {
+      version: 1,
+      projectId: 1,
+      complete: true,
+      files: {
+        // As earlier versions wrote it: `local` is the sha256 of your file, with no LF hash beside it.
+        'crlf.txt': { ...fp('base 1\nbase 2\n'), conflict: { web: fp(web['crlf.txt']), local: hashOf('mine 1\nmine 2\n') } },
+        'merged.txt': { ...fp('base 3\n'), conflict: { web: fp(web['merged.txt']), local: hashOf('mine 3\n') } },
+      },
+    },
+  });
+  const copies = metaFiles(dir).conflicts;
+  const r = await pull({ api: fakeContentApi({ content: web }), dir, items: items('crlf.txt', 'merged.txt') });
+
+  assert.deepEqual(r.conflicts, ['crlf.txt'], 'a line-ending rewrite is not a merge');
+  assert.deepEqual(r.resolved, ['merged.txt']);
+  assert.equal(readIfExists(path.join(copies, 'crlf.txt'))?.toString('utf8'), web['crlf.txt'], 'the web copy must survive');
+  assert.equal(exists(path.join(copies, 'merged.txt')), false);
+  assert.equal(readText(dir, 'crlf.txt'), 'mine 1\r\nmine 2\r\n');
+  assert.equal(readText(dir, 'merged.txt'), 'mine 3 + web 3\n');
+
+  const files = readManifest(dir).files;
+  assert.equal(files['crlf.txt'].sha256, hashOf('base 1\nbase 2\n'), 'the base does not move to the web version');
+  assert.equal(files['crlf.txt'].conflict.local, hashOf('mine 1\r\nmine 2\r\n'));
+  assert.equal(files['crlf.txt'].conflict.localLf, hashOf('mine 1\nmine 2\n'), 'the record now carries the LF hash too');
+  assert.equal(files['merged.txt'].sha256, hashOf(web['merged.txt']));
+  assert.equal('conflict' in files['merged.txt'], false);
+});
 
 test('conflict: a local file the manifest never tracked is a conflict when the web adds other content, and adopted when identical', async (t) => {
   const dir = makeClone(t, { base: { 'a.txt': 'a' }, local: { 'a.txt': 'a', 'new.txt': 'my own', 'same.txt': 'identical' } });
@@ -687,6 +799,7 @@ test('dryRun: reports every kind of change yet writes nothing (files, folders, m
   const forced = await pull({ api, dir, dryRun: true, force: true, items: list });
   assert.ok(forced.backedUp.includes('conf.txt'), 'reports the backup it would make');
   assert.ok(forced.updated.includes('conf.txt'));
+  assert.deepEqual(forced.resolved, ['res.txt'], 'force would keep the conflict you merged, not back it up and replace it');
   assert.ok(forced.added.includes('deleted-here.txt'), 'force would download your deleted file again');
   assert.deepEqual(forced.conflicts, []);
   assert.deepEqual(snapshot(dir), before, 'a forced dry run makes no backup either');

@@ -4,7 +4,7 @@
 // in-process fake fetch; nothing here contacts a real host.
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { getEventListeners } from 'node:events';
+import { getEventListeners, setMaxListeners } from 'node:events';
 import { randomBytes } from 'node:crypto';
 import { NewzenApi, ApiError, pageCount } from '../src/api.mjs';
 import { USER_AGENT } from '../src/config.mjs';
@@ -106,7 +106,8 @@ test('timeoutMs: a server that never sends the headers fails fast with a NETWORK
     assert.equal(err.url, `${server.origin}${ME}`);
     return true;
   });
-  assert.ok(performance.now() - started < 3000, 'the 100 ms option applies, not the 60 s default');
+  // Far from the 60 s default, with room for a busy machine to be slow.
+  assert.ok(performance.now() - started < 10_000, 'the 100 ms option applies, not the 60 s default');
   // On a busy machine the deadline can pass before the server has even read the request.
   assert.ok(server.requests.length <= 1, 'retries: 0 sends no second request');
 });
@@ -125,7 +126,7 @@ test('idleMs: headers followed by a stalled body fail with the idle "no data" er
     assert.match(err.message, /quá thời gian chờ dữ liệu/);
     return true;
   });
-  assert.ok(performance.now() - started < 3000, 'the 100 ms idle limit applies');
+  assert.ok(performance.now() - started < 10_000, 'the 100 ms idle limit applies, not the 60 s default');
   assert.equal(server.requests.length, 1);
 });
 
@@ -281,30 +282,113 @@ test('signal: an abort that lands while a retry is pending stops without sending
   assert.equal(server.requestsFor('/busy.png').length, 1);
 });
 
-test(
-  'signal: an abort during the wait before a retry takes effect at once, not when the wait ends',
-  { todo: 'possible bug: request() checks the signal only after sleep() (Retry-After up to 30 s, backoff up to 8 s)' },
-  async (t) => {
-    const server = await plainServer(t);
-    server.route('/busy.png', () => ({ status: 503, headers: { 'retry-after': '0.8' }, contentType: 'text/plain', body: 'bận' }));
-    const ac = new AbortController();
-    let abortedAt = 0;
-    const abortWhileWaiting = async (url, init) => {
-      const res = await globalThis.fetch(url, init);
-      if (res.status === 503) {
-        setTimeout(() => {
-          abortedAt = performance.now();
-          ac.abort();
-        }, 50);
-      }
-      return res;
+test('signal: an abort during the wait before a retry takes effect at once, not when the wait ends', async (t) => {
+  const server = await plainServer(t);
+  server.route('/busy.png', () => ({ status: 503, headers: { 'retry-after': '0.8' }, contentType: 'text/plain', body: 'bận' }));
+  const ac = new AbortController();
+  let abortedAt = 0;
+  const abortWhileWaiting = async (url, init) => {
+    const res = await globalThis.fetch(url, init);
+    if (res.status === 503) {
+      setTimeout(() => {
+        abortedAt = performance.now();
+        ac.abort();
+      }, 50);
+    }
+    return res;
+  };
+  const api = new NewzenApi({ token: 't', apiUrl: standIn.origin, retries: 3, fetch: abortWhileWaiting });
+  await assert.rejects(api.fetchPublic(`${server.origin}/busy.png`, { signal: ac.signal }), (err) => {
+    assert.ok(err instanceof ApiError);
+    assert.equal(err.code, 'ABORTED');
+    return true;
+  });
+  assert.ok(abortedAt > 0, 'the abort came during the wait');
+  const lag = performance.now() - abortedAt;
+  assert.ok(lag < PROMPT_MS, `the abort took ${Math.round(lag)} ms to stop an 800 ms retry wait`);
+  assert.equal(server.requestsFor('/busy.png').length, 1, 'the retry is never sent');
+});
+
+test('signal: the wait before a retry leaves no timer and no abort listener behind, whether it runs out or is aborted', async () => {
+  const ac = new AbortController();
+  const { signal } = ac;
+  const listeners = () => getEventListeners(signal, 'abort').length;
+  const timers = () => process.getActiveResourcesInfo().filter((type) => type === 'Timeout').length;
+  // In-process responses: no socket, so no timer but the client's own is involved.
+  const busy = (seconds) => new Response('bận', { status: 503, headers: { 'content-type': 'text/plain', 'retry-after': String(seconds) } });
+  const done = () => new Response('xong', { status: 200, headers: { 'content-type': 'text/plain' } });
+
+  // A short wait that runs out: the retry is sent, and only the request in flight listens to the signal.
+  const seen = [];
+  const busyOnce = async () => {
+    seen.push(listeners());
+    return seen.length === 1 ? busy(0.02) : done();
+  };
+  const api = new NewzenApi({ token: 't', apiUrl: standIn.origin, retries: 3, fetch: busyOnce });
+  assert.equal((await api.readFile(1, 'a.txt', { signal })).bytes.toString('utf8'), 'xong');
+  assert.deepEqual(seen, [1, 1], 'the finished wait no longer listens');
+  assert.equal(listeners(), 0);
+
+  // A 30 s wait that is aborted: rejected at once, its timer cleared.
+  const before = timers();
+  let abortedAt = 0;
+  const busyThenAbort = async () => {
+    setTimeout(() => {
+      abortedAt = performance.now();
+      ac.abort();
+    }, 30);
+    return busy(30);
+  };
+  const waiting = new NewzenApi({ token: 't', apiUrl: standIn.origin, retries: 3, fetch: busyThenAbort });
+  await assert.rejects(waiting.readFile(1, 'a.txt', { signal }), (err) => {
+    assert.ok(err instanceof ApiError);
+    assert.equal(err.code, 'ABORTED');
+    return true;
+  });
+  assert.ok(abortedAt > 0 && performance.now() - abortedAt < PROMPT_MS, 'rejected as soon as the signal fired');
+  assert.equal(listeners(), 0, 'no listener left on the signal');
+  assert.ok(timers() <= before, `${timers()} timers left, ${before} before the request: the 30 s wait is still pending`);
+});
+
+test('signal: downloads waiting to retry (after a 503 or a broken body) do not double the listeners on the signal they share', async () => {
+  const ac = new AbortController();
+  const { signal } = ac;
+  setMaxListeners(10, signal); // Node 18's limit for an AbortSignal (newer Node sets none, so it is set here)
+  const warnings = [];
+  const onWarning = (warning) => warnings.push(warning.name);
+  process.on('warning', onWarning);
+  try {
+    // Six downloads (the default concurrency) all fail once, half with a 503 and half with a body
+    // that breaks off, so all six wait for their retry at the same time.
+    const seen = [];
+    const calls = new Map();
+    const failOnce = async (url) => {
+      seen.push(getEventListeners(signal, 'abort').length);
+      calls.set(url, (calls.get(url) ?? 0) + 1);
+      if (calls.get(url) > 1) return new Response('xong', { status: 200, headers: { 'content-type': 'text/plain' } });
+      if (calls.size % 2) return new Response('bận', { status: 503, headers: { 'content-type': 'text/plain', 'retry-after': '0.05' } });
+      const broken = new ReadableStream({ start: (controller) => controller.error(new Error('mất kết nối')) });
+      return new Response(broken, { status: 200, headers: { 'content-type': 'text/plain' } });
     };
-    const api = new NewzenApi({ token: 't', apiUrl: standIn.origin, retries: 3, fetch: abortWhileWaiting });
-    await assert.rejects(api.fetchPublic(`${server.origin}/busy.png`, { signal: ac.signal }), { code: 'ABORTED' });
-    const lag = performance.now() - abortedAt;
-    assert.ok(lag < PROMPT_MS, `the abort took ${Math.round(lag)} ms to stop an 800 ms retry wait`);
-  },
-);
+    const api = new NewzenApi({ token: 't', apiUrl: standIn.origin, retries: 3, fetch: failOnce });
+    const names = ['a', 'b', 'c', 'd', 'e', 'f'].map((name) => `${name}.txt`);
+    const bodies = await Promise.all(names.map((name) => api.readFile(1, name, { signal })));
+    assert.deepEqual(
+      bodies.map((body) => body.bytes.toString('utf8')),
+      names.map(() => 'xong'),
+    );
+    assert.equal(seen.length, 12, 'each download was retried once');
+    assert.ok(Math.max(...seen) <= 6, `${Math.max(...seen)} listeners for 6 downloads (${seen})`);
+    assert.equal(getEventListeners(signal, 'abort').length, 0);
+    await new Promise((resolve) => setImmediate(resolve)); // a warning is emitted on the next tick
+    assert.deepEqual(
+      warnings.filter((name) => name === 'MaxListenersExceededWarning'),
+      [],
+    );
+  } finally {
+    process.off('warning', onWarning);
+  }
+});
 
 test('signal: an already-aborted signal stops every download method before any request is made', async (t) => {
   const server = await apiServer(t, { items: [{ path: 'a.txt' }], content: { 'a.txt': 'A' }, asset: { 'b.png': makePng() } });
@@ -425,37 +509,73 @@ test('UNAUTHORIZED: an HTTP-200 envelope with code 401, as a number or a string,
       return true;
     });
   }
-  // Without an explicit hint, the message tells the user to log in again.
-  server.enqueue(ME, jsonSpec(UNAUTHORIZED_ENVELOPE, 200));
-  const plain = new NewzenApi({ token: 't', apiUrl: server.origin });
-  await assert.rejects(plain.me(), (err) => {
-    assert.equal(err.code, 'UNAUTHORIZED');
-    assert.ok(err.message.includes('Chạy lại: newzen login'), err.message);
-    return true;
-  });
+  // Without a hint the message names no way to log in again: the command line and the UI each add their own.
+  for (const status of [200, 401]) {
+    server.enqueue(ME, jsonSpec(UNAUTHORIZED_ENVELOPE, status));
+    const plain = new NewzenApi({ token: 't', apiUrl: server.origin });
+    await assert.rejects(plain.me(), (err) => {
+      assert.equal(err.code, 'UNAUTHORIZED', `HTTP ${status}`);
+      assert.equal(err.message, 'Phiên đăng nhập đã hết hạn hoặc token sai (401).', `HTTP ${status}`);
+      return true;
+    });
+  }
 });
 
-test(
-  'UNAUTHORIZED: an HTTP-200 envelope with code 401 also tries onUnauthorized once, like HTTP 401',
-  { todo: 'possible bug: only HTTP 401 calls refreshToken(); a 200 envelope with code 401 throws at once' },
-  async (t) => {
-    const server = await apiServer(t, { me: { username: 'refreshed' } });
-    server.enqueue(ME, jsonSpec(UNAUTHORIZED_ENVELOPE, 200));
+test('UNAUTHORIZED: an HTTP-200 envelope with code 401 also tries onUnauthorized once, like HTTP 401', async (t) => {
+  const server = await apiServer(t, { me: { username: 'refreshed' } });
+  server.enqueue(ME, jsonSpec(UNAUTHORIZED_ENVELOPE, 200));
+  let refreshed = 0;
+  const api = new NewzenApi({
+    token: 'stale',
+    apiUrl: server.origin,
+    onUnauthorized: async () => {
+      refreshed += 1;
+      return 'fresh';
+    },
+  });
+  const me = await api.me();
+  assert.equal(me.username, 'refreshed');
+  assert.equal(refreshed, 1);
+  assert.deepEqual(
+    server.requestsFor(ME).map((req) => req.authorization),
+    ['Bearer stale', 'Bearer fresh'],
+  );
+  assert.equal(api.token, 'fresh');
+});
+
+test('UNAUTHORIZED: one refresh per request across HTTP 401 and 200 envelopes with code 401, never a loop', async (t) => {
+  // Without the queued answers the route would succeed, so a third request would make the call resolve.
+  const server = await apiServer(t, { me: { username: 'never reached' } });
+  const hint = 'Đăng nhập lại trong cửa sổ NewZen Clone.';
+  const cases = {
+    'envelope, then envelope': [jsonSpec(UNAUTHORIZED_ENVELOPE, 200), jsonSpec(UNAUTHORIZED_ENVELOPE, 200)],
+    'HTTP 401, then envelope': [jsonSpec(UNAUTHORIZED_ENVELOPE, 401), jsonSpec(UNAUTHORIZED_ENVELOPE, 200)],
+    'envelope, then HTTP 401': [jsonSpec(UNAUTHORIZED_ENVELOPE, 200), jsonSpec(UNAUTHORIZED_ENVELOPE, 401)],
+  };
+  for (const [label, answers] of Object.entries(cases)) {
+    for (const answer of answers) server.enqueue(ME, answer);
     let refreshed = 0;
     const api = new NewzenApi({
       token: 'stale',
       apiUrl: server.origin,
+      unauthorizedHint: hint,
       onUnauthorized: async () => {
         refreshed += 1;
-        return 'fresh';
+        return `fresh-${refreshed}`;
       },
     });
-    const me = await api.me();
-    assert.equal(me.username, 'refreshed');
-    assert.equal(refreshed, 1);
-    assert.equal(server.requestsFor(ME)[1]?.authorization, 'Bearer fresh');
-  },
-);
+    const sent = server.requestsFor(ME).length;
+    await assert.rejects(api.me(), (err) => {
+      assert.ok(err instanceof ApiError, label);
+      assert.equal(err.code, 'UNAUTHORIZED', label);
+      assert.ok(err.message.includes(hint), `${label}: ${err.message}`);
+      return true;
+    });
+    assert.equal(refreshed, 1, `${label}: one refresh attempt`);
+    const authorizations = server.requestsFor(ME).slice(sent).map((req) => req.authorization);
+    assert.deepEqual(authorizations, ['Bearer stale', 'Bearer fresh-1'], `${label}: one retry with the fresh token`);
+  }
+});
 
 test('fetchPublic: a 401 from a public URL is a plain HTTP error and never refreshes the login', async (t) => {
   const cdn = await plainServer(t);
@@ -465,6 +585,7 @@ test('fetchPublic: a 401 from a public URL is a plain HTTP error and never refre
     token: 't',
     apiUrl: standIn.origin,
     retries: 3,
+    unauthorizedHint: 'Đăng nhập lại.',
     onUnauthorized: async () => {
       refreshed += 1;
       return 'fresh';
@@ -475,6 +596,7 @@ test('fetchPublic: a 401 from a public URL is a plain HTTP error and never refre
     assert.equal(err.code, 'HTTP');
     assert.equal(err.status, 401);
     assert.ok(!err.message.includes(api.unauthorizedHint), err.message);
+    assert.ok(!err.message.includes('hết hạn'), err.message);
     return true;
   });
   assert.equal(refreshed, 0);

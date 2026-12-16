@@ -4,8 +4,8 @@ import { clean } from './ui.mjs';
 
 const WIN_RESERVED = /^(con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])(\..*)?$/i;
 const WIN_INVALID = /[<>:"|?*\u0000-\u001f]/;
-/** Control characters, plus bidi overrides that make a name display differently from what it is. */
-const CONTROL = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
+/** Control characters, plus bidi overrides that make a name display differently from what it is (all of Bidi_Control). */
+const CONTROL = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
 /** Never written from remote data: a planted .git/hooks file would run on the next git command. */
 const PROTECTED_SEGMENT = /^(\.git|git~\d+)$/i;
 
@@ -29,14 +29,19 @@ export function foldFor(platform = process.platform) {
 /**
  * Turns a path from the API into a safe relative path ("a/b/c.ts"), or explains why it is refused:
  * absolute paths, "..", .git folders, the project's own .newzen folder, and names Windows cannot store.
+ * The rel is NFC, and passing it through here again gives it back unchanged (sync.mjs relies on that).
  */
 export function toSafeRelative(remotePath, { platform = process.platform } = {}) {
-  if (typeof remotePath !== 'string' || !remotePath.trim()) return { ok: false, reason: 'đường dẫn rỗng' };
-  const unified = remotePath.replace(/\\/g, '/');
-  if (/^[a-zA-Z]:/.test(unified) || unified.startsWith('//')) return { ok: false, reason: 'đường dẫn tuyệt đối' };
+  if (typeof remotePath !== 'string') return { ok: false, reason: 'đường dẫn rỗng' };
+  const unified = remotePath.normalize('NFC').replace(/\\/g, '/');
+  // A UNC or device path ("//server/x", "\\?\C:\x") shows only in its leading slashes, so it is checked before they are dropped.
+  if (unified.startsWith('//')) return { ok: false, reason: 'đường dẫn tuyệt đối' };
   const isDir = unified.endsWith('/');
   const parts = unified.split('/').filter((segment) => segment !== '' && segment !== '.');
-  if (!parts.length) return { ok: false, reason: 'đường dẫn rỗng' };
+  const rel = parts.join('/');
+  // Every other check looks at the result, not the input: "/C:/x" gives the drive path "C:/x", "/ " a blank name.
+  if (!rel.trim()) return { ok: false, reason: 'đường dẫn rỗng' };
+  if (/^[a-zA-Z]:/.test(rel)) return { ok: false, reason: 'đường dẫn tuyệt đối' };
 
   for (const segment of parts) {
     if (segment === '..') return { ok: false, reason: 'chứa ".." (trỏ ra ngoài thư mục project)' };
@@ -50,7 +55,7 @@ export function toSafeRelative(remotePath, { platform = process.platform } = {})
     }
   }
   if (parts[0].toLowerCase() === '.newzen') return { ok: false, reason: 'trùng thư mục .newzen/ của công cụ' };
-  return { ok: true, rel: parts.join('/').normalize('NFC'), isDir };
+  return { ok: true, rel, isDir };
 }
 
 /** Absolute path of `rel` under `root`; throws if it would land outside `root`. */
@@ -108,9 +113,10 @@ export async function containment(root) {
  *   "pages/**"   everything under top-level pages/
  *   "/robots.txt" a leading "/" anchors the pattern at the project root
  *   "?"          one character, "*" anything but "/", "**" anything
+ * The glob is NFC-normalized like every rel it is matched against, so "ả" typed as a + U+0309 still matches.
  */
 export function globToRegExp(glob) {
-  let g = String(glob).trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  let g = String(glob).normalize('NFC').trim().replace(/\\/g, '/').replace(/^\.\//, '');
   const rooted = g.startsWith('/');
   g = g.replace(/^\/+/, '');
   if (g.endsWith('/')) g += '**';
@@ -149,8 +155,8 @@ export function makeFilter(include = [], exclude = []) {
 
 /**
  * Splits the API listing into files to download and folders to create, and drops what cannot be
- * written safely: unsafe paths, two names that differ only in case (on Windows/macOS), and a file
- * whose name is also used by a folder.
+ * written safely: unsafe paths, two names that differ only in case (on Windows/macOS) or only in
+ * Unicode normalization (NFC/NFD, everywhere), and a file whose name is also used by a folder.
  */
 export function planEntries(items, { filter = null, platform = process.platform } = {}) {
   const fold = foldFor(platform);
@@ -158,6 +164,8 @@ export function planEntries(items, { filter = null, platform = process.platform 
   const dirs = new Set();
   const skipped = [];
   const byKey = new Map();
+  /** A remote path as spelled, before NFC: two spellings of one rel are an NFC/NFD twin, one spelling is a repeated entry. */
+  const spelling = (raw) => raw.replace(/\\/g, '/').split('/').filter((segment) => segment !== '' && segment !== '.').join('/');
 
   for (const item of Array.isArray(items) ? items : []) {
     const raw = item?.path;
@@ -175,6 +183,9 @@ export function planEntries(items, { filter = null, platform = process.platform 
     const existing = byKey.get(key);
     if (existing) {
       if (existing.rel !== safe.rel) skipped.push({ path: clean(raw), reason: `trùng tên với "${existing.rel}" (chỉ khác hoa/thường)` });
+      else if (spelling(existing.item.path) !== spelling(raw)) {
+        skipped.push({ path: clean(raw), reason: `trùng tên với "${existing.rel}" (chỉ khác dạng Unicode NFC/NFD)` });
+      }
       continue;
     }
     const entry = { rel: safe.rel, item };

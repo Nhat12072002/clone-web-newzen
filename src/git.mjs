@@ -40,15 +40,25 @@ export function hasGit() {
   return Boolean(exe) && spawnSync(exe, ['--version'], { encoding: 'utf8', windowsHide: true }).status === 0;
 }
 
-/** { inRepo, top }: whether `dir` is in a git work tree, and whether it is that work tree's top folder. */
+/**
+ * { inRepo, top }: whether `dir` is in a git repository, and whether it is the top folder of a work tree.
+ * A .git folder or a bare repository (or a folder inside one) is in a repository but in no work tree,
+ * so it is never a top: there rev-parse --show-cdup succeeds with empty output, hence --is-inside-work-tree.
+ */
 function repoState(dir) {
-  const res = git(dir, ['rev-parse', '--show-cdup']);
+  const res = git(dir, ['rev-parse', '--is-inside-work-tree', '--show-cdup']);
   if (res.status !== 0) return { inRepo: false, top: false };
-  return { inRepo: true, top: res.stdout.trim() === '' };
+  const [inside, cdup = ''] = res.stdout.split(/\r?\n/);
+  return { inRepo: true, top: inside.trim() === 'true' && cdup.trim() === '' };
 }
 
 export function isRepoRoot(dir) {
   return hasGit() && repoState(path.resolve(dir)).top;
+}
+
+/** Whether the repository at `dir` has a commit yet (a repository made by initRepo has none at first). */
+export function hasCommits(dir) {
+  return git(path.resolve(dir), ['rev-parse', '--verify', '-q', 'HEAD']).status === 0;
 }
 
 /** Keeps the tool's .newzen/ folder out of commits without touching the project's own .gitignore. */

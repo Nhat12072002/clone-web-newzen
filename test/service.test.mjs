@@ -19,6 +19,7 @@ import {
   forgetRecent,
 } from '../src/service.mjs';
 import { makeFilter, planEntries } from '../src/paths.mjs';
+import { UsageError } from '../src/errors.mjs';
 import { VERSION } from '../src/config.mjs';
 import { NewzenApi } from '../src/api.mjs';
 import { saveAuth } from '../src/auth.mjs';
@@ -326,8 +327,14 @@ test('connect: a rejected token says where it came from, and a --token or NEWZEN
 
   delete process.env.NEWZEN_TOKEN;
   await saveAuth({ token: 'saved-token', cookies: [] }, authFile); // nothing to renew it from
+  // The saved login names no way to log in again (the UI words its own); the command line passes one.
   const viaFile = await connect();
-  await assert.rejects(viaFile.api.me(), (err) => err.code === 'UNAUTHORIZED' && /newzen login/.test(err.message));
+  await assert.rejects(viaFile.api.me(), (err) => err.code === 'UNAUTHORIZED' && err.message === 'Phiên đăng nhập đã hết hạn hoặc token sai (401).');
+  const fromCli = await connect({ loginHint: 'Chạy lại: newzen login' });
+  await assert.rejects(fromCli.api.me(), (err) => err.code === 'UNAUTHORIZED' && err.message === 'Phiên đăng nhập đã hết hạn hoặc token sai (401). Chạy lại: newzen login');
+  // A token given by flag or environment keeps saying where it came from, whatever the login hint.
+  const flagged = await connect({ flagToken: 'wrong-token', loginHint: 'Chạy lại: newzen login' });
+  await assert.rejects(flagged.api.me(), (err) => err.code === 'UNAUTHORIZED' && /--token/.test(err.message) && !/newzen login/.test(err.message));
 });
 
 test('connect: an expired saved token is renewed from the saved browser session before use', async (t) => {
@@ -616,16 +623,16 @@ test('selectionToInclude: picking every entry gives [] (no filter at all), and s
   assert.deepEqual(selectionToInclude([], []), []);
 });
 
-test('selectionToInclude: root files are anchored with a leading "/", folders become "/name/**", in listing order', () => {
+test('selectionToInclude: every pick is anchored with a leading "/" ("/name" is a folder and all in it), in listing order', () => {
   const top = [
     { name: 'css', type: 'dir', files: 2 },
     { name: 'pages', type: 'dir', files: 3 },
     { name: 'index.html', type: 'file', files: 1 },
     { name: 'robots.txt', type: 'file', files: 1 },
   ];
-  assert.deepEqual(selectionToInclude(top, ['index.html', 'pages']), ['/pages/**', '/index.html']);
+  assert.deepEqual(selectionToInclude(top, ['index.html', 'pages']), ['/pages', '/index.html']);
   assert.deepEqual(selectionToInclude(top, ['robots.txt']), ['/robots.txt']);
-  assert.deepEqual(selectionToInclude(top, ['css', 'pages', 'index.html']), ['/css/**', '/pages/**', '/index.html']);
+  assert.deepEqual(selectionToInclude(top, ['css', 'pages', 'index.html']), ['/css', '/pages', '/index.html']);
 });
 
 test('selectionToInclude + makeFilter: a picked root file selects only itself, not a same-named file in a folder', () => {
@@ -647,7 +654,7 @@ test('selectionToInclude + makeFilter: a picked folder selects everything under 
   const listing = items('pages/a.html', 'pages/deep/er/b.html', 'pages/drafts/', 'pagesold/c.html', 'pages.html', 'blog/pages/d.html', 'index.html');
   const { top, paths } = summarizeListing(listing);
   const include = selectionToInclude(top, ['pages']);
-  assert.deepEqual(include, ['/pages/**']);
+  assert.deepEqual(include, ['/pages']);
   const filter = makeFilter(include, []);
   assert.deepEqual(paths.filter(filter), ['pages/a.html', 'pages/deep/er/b.html']);
   assert.deepEqual(planEntries(listing, { filter }).dirs, ['pages/drafts'], 'folders inside the pick are created too');
@@ -656,22 +663,24 @@ test('selectionToInclude + makeFilter: a picked folder selects everything under 
   assert.deepEqual(paths.filter(mixed), ['pages/a.html', 'pages/deep/er/b.html', 'index.html']);
 });
 
-test(
-  'selectionToInclude: a pick that names no current entry does not turn into "everything"',
-  { todo: 'possible bug: a selection whose names are all gone from the listing returns [], which means download everything' },
-  () => {
-    // e.g. the folder was renamed on the web after the preview, and the listing was fetched again
-    const { top, paths } = summarizeListing(items('index.html', 'css/site.css', 'pages/a.html'));
-    const include = selectionToInclude(top, ['renamed-folder']);
-    assert.notDeepEqual(include, [], '[] means no filter at all');
-    const filter = makeFilter(include, []) ?? (() => true);
-    assert.deepEqual(paths.filter(filter), []);
-  },
-);
+test('selectionToInclude: a pick that names no current entry does not turn into "everything"', () => {
+  // e.g. the folder was renamed on the web after the preview, and the listing was fetched again
+  const { top, paths } = summarizeListing(items('index.html', 'css/site.css', 'pages/a.html'));
+  const gone = (err) => err instanceof UsageError && err.message === 'Các mục bạn chọn không còn trên web. Bấm “Xem project” để tải lại danh sách.';
+  assert.throws(() => selectionToInclude(top, ['renamed-folder']), gone, '[] would mean no filter at all');
+  assert.throws(() => selectionToInclude(top, ['renamed-folder', 'old.html']), gone);
+  assert.throws(() => selectionToInclude([], ['css']), gone, 'the project has nothing left');
+  // A pick that still names an entry keeps just the entries that are there.
+  const include = selectionToInclude(top, ['renamed-folder', 'css']);
+  assert.deepEqual(include, ['/css']);
+  assert.deepEqual(paths.filter(makeFilter(include, [])), ['css/site.css']);
+});
 
 test(
   'selectionToInclude: a picked name is matched literally, not as a case-insensitive glob',
-  { todo: 'possible bug: picked names are not escaped and match case-insensitively, so "v*" also picks v1/ and "Docs" also picks docs/' },
+  {
+    todo: 'known limitation (Linux/macOS only): picked names go through the case-insensitive glob matcher, so "v*" also picks v1/ and "Docs" also picks docs/',
+  },
   () => {
     // Such names are valid on Linux and macOS (Windows refuses * and ?, and folds case anyway).
     const top = [
@@ -690,21 +699,39 @@ test(
   },
 );
 
-test(
-  'selectionToInclude: picking an empty top-level folder still creates that folder',
-  { todo: 'possible bug: "/name/**" does not match the folder marker "name" itself, so a picked empty folder is never created' },
-  () => {
-    const listing = items('index.html', 'uploads/', 'css/site.css');
-    const { top } = summarizeListing(listing);
-    assert.deepEqual(top.find((entry) => entry.name === 'uploads'), { name: 'uploads', type: 'dir', files: 0 });
-    const plan = planEntries(listing, { filter: makeFilter(selectionToInclude(top, ['uploads', 'index.html']), []) });
-    assert.deepEqual(
-      plan.files.map((f) => f.rel),
-      ['index.html'],
-    );
-    assert.deepEqual(plan.dirs, ['uploads']);
-  },
-);
+test('selectionToInclude: picking an empty top-level folder still creates that folder', () => {
+  const listing = items('index.html', 'uploads/', 'drafts/', 'css/site.css');
+  const { top } = summarizeListing(listing);
+  assert.deepEqual(top.find((entry) => entry.name === 'uploads'), { name: 'uploads', type: 'dir', files: 0 });
+  const include = selectionToInclude(top, ['uploads', 'index.html']);
+  assert.deepEqual(include, ['/uploads', '/index.html']);
+  const plan = planEntries(listing, { filter: makeFilter(include, []) });
+  assert.deepEqual(
+    plan.files.map((f) => f.rel),
+    ['index.html'],
+  );
+  assert.deepEqual(plan.dirs, ['uploads'], 'the picked empty folder, not the other one');
+});
+
+test('selectionToInclude: a picked folder whose name ends in a space picks that folder, not the one without the space', () => {
+  // globToRegExp trims a pattern, so "/docs " would turn into "/docs". A no-break space at the end
+  // of a name is valid on every platform (Windows refuses only a plain space or a dot there).
+  const listing = items('docs /a.html', 'docs/b.html', 'index.html');
+  const { top, paths } = summarizeListing(listing);
+  const include = selectionToInclude(top, ['docs ', 'index.html']);
+  assert.deepEqual(include, ['/docs /**', '/index.html']);
+  assert.deepEqual(paths.filter(makeFilter(include, [])), ['docs /a.html', 'index.html']);
+  // A plain space at the end (a valid name on Linux and macOS) is kept the same way.
+  const spaced = selectionToInclude(
+    [
+      { name: 'docs ', type: 'dir', files: 1 },
+      { name: 'docs', type: 'dir', files: 1 },
+    ],
+    ['docs '],
+  );
+  assert.deepEqual(spaced, ['/docs /**']);
+  assert.deepEqual(['docs /a.html', 'docs/b.html'].filter(makeFilter(spaced, [])), ['docs /a.html']);
+});
 
 // ---- recent clones ----
 
@@ -829,19 +856,30 @@ test('forgetRecent: drops only that folder and keeps the other settings', async 
   assert.deepEqual(await recentDirs(), [b]);
 });
 
-test(
-  'rememberRecent/forgetRecent: a recent entry whose dir is not a string does not break them',
-  { todo: 'possible bug: path.resolve throws on a non-string dir, so rememberRecent silently records nothing and forgetRecent throws' },
-  async (t) => {
-    const home = isolate(t);
-    const dir = path.join(tmpDir(t), 'site');
-    writePrefs(home, { recent: [{ projectId: 1, dir: 5 }] }); // e.g. a hand-edited config.json
-    await rememberRecent({ projectId: 2, name: 'New', domain: null, dir });
-    assert.deepEqual(await recentDirs(), [dir]);
-    await forgetRecent(dir);
-    assert.deepEqual(await listRecent(), []);
-  },
-);
+test('rememberRecent/forgetRecent: a recent entry whose dir is not a string does not break them', async (t) => {
+  const home = isolate(t);
+  const root = tmpDir(t);
+  const [dir, other] = ['site', 'other'].map((name) => path.join(root, name));
+  // e.g. a hand-edited config.json
+  const broken = [5, true, ['site'], { path: dir }].map((value, i) => ({ projectId: 10 + i, dir: value }));
+  writePrefs(home, { recent: [...broken, { projectId: 1, name: 'Other', domain: null, dir: other }] });
+
+  await rememberRecent({ projectId: 2, name: 'New', domain: null, dir });
+  assert.deepEqual(await recentDirs(), [dir, other]);
+  assert.deepEqual(
+    readPrefs(home).recent.map((entry) => entry.dir),
+    [dir, other],
+    'the broken entries are dropped',
+  );
+
+  writePrefs(home, { ...readPrefs(home), recent: [...broken, ...readPrefs(home).recent] });
+  await forgetRecent(dir);
+  assert.deepEqual(await recentDirs(), [other]);
+  assert.deepEqual(
+    readPrefs(home).recent.map((entry) => entry.dir),
+    [other],
+  );
+});
 
 // ---- runClone / runPull against the mock API ----
 
@@ -933,14 +971,14 @@ test('runClone + runPull: a selection from the preview downloads only the picked
   const { api } = await connect();
   const listed = await api.listFiles(TARGET.projectId);
   const include = selectionToInclude(summarizeListing(listed).top, ['index.html', 'css']);
-  assert.deepEqual(include, ['/css/**', '/index.html']);
+  assert.deepEqual(include, ['/css', '/index.html']);
 
   const clone = await runClone({ api, target: TARGET, project: config.view, dir, include, git: false, items: listed, showProgress: false });
   assert.deepEqual([...clone.result.added].sort(), ['css/site.css', 'index.html']);
   assert.equal(fs.existsSync(path.join(dir, 'pages')), false, 'pages/index.html is not the picked index.html');
   assert.equal(fs.existsSync(path.join(dir, 'img')), false);
   assert.equal(fs.existsSync(path.join(dir, 'empty')), false);
-  assert.deepEqual(readMeta(dir).filters, { include: ['/css/**', '/index.html'], exclude: [] });
+  assert.deepEqual(readMeta(dir).filters, { include: ['/css', '/index.html'], exclude: [] });
   assert.deepEqual(
     server.requestsFor(READ).map((r) => r.query.path_file).sort(),
     ['css/site.css', 'index.html'],
@@ -952,7 +990,7 @@ test('runClone + runPull: a selection from the preview downloads only the picked
   config.content['css/print.css'] = '@media print{}';
   config.content['pages/index.html'] = '<h1>Pages v2</h1>';
   const pull = await runPull({ api, dir, meta: readMeta(dir), showProgress: false });
-  assert.deepEqual(pull.filters, { include: ['/css/**', '/index.html'], exclude: [] });
+  assert.deepEqual(pull.filters, { include: ['/css', '/index.html'], exclude: [] });
   assert.deepEqual(pull.result.added, ['css/print.css']);
   assert.deepEqual([...pull.result.unchanged].sort(), ['css/site.css', 'index.html']);
   assert.equal(fs.existsSync(path.join(dir, 'pages')), false);
@@ -963,7 +1001,23 @@ test('runClone + runPull: a selection from the preview downloads only the picked
   assert.deepEqual([...once.result.added].sort(), ['pages/blog/post.html', 'pages/index.html']);
   assert.deepEqual(once.result.deleted, [], 'files outside this pull stay');
   assert.equal(fs.readFileSync(path.join(dir, 'css', 'print.css'), 'utf8'), '@media print{}');
-  assert.deepEqual(readMeta(dir).filters, { include: ['/css/**', '/index.html'], exclude: [] });
+  assert.deepEqual(readMeta(dir).filters, { include: ['/css', '/index.html'], exclude: [] });
+});
+
+test('runClone: a selection with an empty folder in it creates that folder', async (t) => {
+  const config = siteConfig();
+  const server = await mockApi(t, config);
+  isolate(t, { server, token: 'test-token' });
+  const dir = path.join(tmpDir(t), 'site');
+  const { api } = await connect();
+  const include = selectionToInclude(summarizeListing(config.items).top, ['empty', 'index.html']);
+  assert.deepEqual(include, ['/empty', '/index.html']);
+
+  const clone = await runClone({ api, target: TARGET, project: config.view, dir, include, git: false, items: config.items, showProgress: false });
+  assert.deepEqual(clone.result.added, ['index.html']);
+  assert.ok(fs.statSync(path.join(dir, 'empty')).isDirectory());
+  assert.equal(fs.existsSync(path.join(dir, 'pages')), false);
+  assert.equal(readManifest(dir).complete, true);
 });
 
 test('runPull (git: false): applies web edits, additions and deletions, keeps local edits, stamps lastSyncAt', async (t) => {
@@ -1139,36 +1193,111 @@ test('runClone with git: inside another repository the git step is skipped and s
   assert.notEqual(gitRun(work, 'rev-parse', '--verify', '-q', 'HEAD').status, 0, 'nothing was committed to the outer repository');
 });
 
-test(
-  'runPull with git: after an interrupted clone, the next pull makes the clone commit',
-  { skip: GIT_SKIP, todo: 'possible bug: runPull checks !isRepoRoot(root), which is false once clone ran git init, so a resumed clone is never committed' },
-  async (t) => {
-    const config = siteConfig();
-    const server = await mockApi(t, config);
-    const home = isolate(t, { server, token: 'test-token' });
-    isolateGit(t, home);
-    const dir = path.join(tmpDir(t), 'site');
-    const { api } = await connect();
-    const controller = new AbortController();
-    const clone = await runClone({
-      api,
-      target: TARGET,
-      project: config.view,
-      dir,
-      concurrency: 1,
-      items: config.items,
-      signal: controller.signal,
-      onEvent: stopAfterFirstFile(controller),
-      showProgress: false,
-    });
-    assert.equal(clone.result.aborted, true);
-    assert.deepEqual(clone.git, { ok: true, created: true }); // the repository exists, the first commit does not
+/** A clone with git that stops after its first file: the repository is there, its first commit is not. */
+async function interruptedGitClone(api, config, dir) {
+  const controller = new AbortController();
+  const clone = await runClone({
+    api,
+    target: TARGET,
+    project: config.view,
+    dir,
+    concurrency: 1,
+    items: config.items,
+    signal: controller.signal,
+    onEvent: stopAfterFirstFile(controller),
+    showProgress: false,
+  });
+  assert.equal(clone.result.aborted, true);
+  assert.deepEqual(clone.result.added, ['index.html']);
+  assert.deepEqual(clone.git, { ok: true, created: true }); // the repository exists, the first commit does not
+  assert.notEqual(gitRun(dir, 'rev-parse', '--verify', '-q', 'HEAD').status, 0);
+}
+
+test('runPull with git: after an interrupted clone, the next pull makes the clone commit', { skip: GIT_SKIP }, async (t) => {
+  const config = siteConfig();
+  const server = await mockApi(t, config);
+  const home = isolate(t, { server, token: 'test-token' });
+  isolateGit(t, home);
+  const work = tmpDir(t);
+  const { api } = await connect();
+
+  // The same with commit: true ("Tải tiếp" in the UI) and without it (newzen pull without --commit).
+  for (const commit of [false, true]) {
+    const dir = path.join(work, `site-commit-${commit}`);
+    await interruptedGitClone(api, config, dir);
 
     // "The clone stopped before its first commit: finish what it started." (service.mjs, runPull)
-    const pull = await runPull({ api, dir, meta: readMeta(dir), showProgress: false });
+    const pull = await runPull({ api, dir, meta: readMeta(dir), commit, showProgress: false });
     assert.deepEqual(pull.result.failed, []);
-    assert.equal(pull.git?.committed, true, 'the pull should make the clone commit');
-    assert.deepEqual(gitLines(dir, 'log', '--format=%s'), ['chore: clone NewZenSite project 5 (Demo Site)']);
+    assert.deepEqual(pull.result.unchanged, ['index.html']);
+    assert.equal(pull.git?.committed, true, `the pull should make the clone commit (commit: ${commit})`);
+    assert.equal(pull.git.hash, gitLines(dir, 'rev-parse', '--short', 'HEAD')[0]);
+    assert.deepEqual(gitLines(dir, 'log', '--format=%s'), ['chore: clone NewZenSite project 5 (Demo Site)'], 'the clone commit, not a pull commit');
+    assert.deepEqual(gitLines(dir, 'ls-files').sort(), SITE_FILES, 'with the file the clone got before it stopped');
     assert.deepEqual(gitLines(dir, 'status', '--porcelain'), [], 'every downloaded file is committed');
-  },
-);
+  }
+});
+
+test('runPull with git: after an interrupted clone, a pull with failed files still makes the clone commit, as runClone does', { skip: GIT_SKIP }, async (t) => {
+  const config = siteConfig();
+  const server = await mockApi(t, config);
+  const home = isolate(t, { server, token: 'test-token' });
+  isolateGit(t, home);
+  const work = tmpDir(t);
+  const { api } = await connect();
+  const css = config.content['css/site.css'];
+  delete config.content['css/site.css']; // the web cannot send this file for now
+  const withoutCss = SITE_FILES.filter((rel) => rel !== 'css/site.css');
+
+  // runClone commits what it got when its download ends, failed files or not.
+  const cloneDir = path.join(work, 'cloned');
+  const clone = await runClone({ api, target: TARGET, project: config.view, dir: cloneDir, items: config.items, showProgress: false });
+  assert.deepEqual(clone.result.failed.map((f) => f.path), ['css/site.css']);
+  assert.equal(clone.git?.committed, true, clone.git?.reason);
+  assert.deepEqual(gitLines(cloneDir, 'ls-files').sort(), withoutCss);
+
+  // A clone that stopped and is finished by a pull gets the same commit.
+  const dir = path.join(work, 'resumed');
+  await interruptedGitClone(api, config, dir);
+  const partial = await runPull({ api, dir, meta: readMeta(dir), commit: true, showProgress: false });
+  assert.deepEqual(
+    partial.result.failed.map((f) => f.path),
+    ['css/site.css'],
+  );
+  assert.equal(readManifest(dir).complete, false);
+  assert.equal(partial.git?.committed, true, partial.git?.reason);
+  assert.deepEqual(gitLines(dir, 'log', '--format=%s'), ['chore: clone NewZenSite project 5 (Demo Site)'], 'the clone commit, not a pull commit');
+  assert.deepEqual(gitLines(dir, 'ls-files').sort(), withoutCss);
+  assert.deepEqual(gitLines(dir, 'status', '--porcelain'), [], 'every downloaded file is committed');
+
+  // From then on a pull commits only what it changed: here the file that failed before.
+  config.content['css/site.css'] = css;
+  const rest = await runPull({ api, dir, meta: readMeta(dir), commit: true, showProgress: false });
+  assert.deepEqual(rest.result.added, ['css/site.css']);
+  assert.equal(rest.git?.committed, true, rest.git?.reason);
+  assert.deepEqual(gitLines(dir, 'log', '--format=%s'), ['chore: pull NewZenSite project 5 (+1 ~0 -0)', 'chore: clone NewZenSite project 5 (Demo Site)']);
+  assert.deepEqual(gitLines(dir, 'ls-files').sort(), SITE_FILES);
+  assert.deepEqual(gitLines(dir, 'status', '--porcelain'), []);
+});
+
+test('runPull with git: after an interrupted clone, a dry run or a stopped pull does not make the clone commit', { skip: GIT_SKIP }, async (t) => {
+  const config = siteConfig();
+  const server = await mockApi(t, config);
+  const home = isolate(t, { server, token: 'test-token' });
+  isolateGit(t, home);
+  const dir = path.join(tmpDir(t), 'site');
+  const { api } = await connect();
+  await interruptedGitClone(api, config, dir);
+  const noCommit = () => gitRun(dir, 'rev-parse', '--verify', '-q', 'HEAD').status !== 0;
+
+  const dry = await runPull({ api, dir, meta: readMeta(dir), dryRun: true, commit: true, showProgress: false });
+  assert.equal(dry.git, null);
+  assert.ok(noCommit(), 'a dry run commits nothing');
+
+  const controller = new AbortController();
+  controller.abort();
+  const stopped = await runPull({ api, dir, meta: readMeta(dir), items: config.items, signal: controller.signal, commit: true, showProgress: false });
+  assert.equal(stopped.result.aborted, true);
+  assert.equal(stopped.git, null);
+  assert.ok(noCommit(), 'a stopped pull commits nothing');
+});

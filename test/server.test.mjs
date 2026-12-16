@@ -810,7 +810,7 @@ test('jobs: a clone with a selection downloads only the chosen top-level entries
   assert.deepEqual(sorted(job.result.lists.added), ['css/site.css', 'index.html']);
   assert.equal(fs.existsSync(path.join(dir, 'img')), false);
   assert.equal(fs.existsSync(path.join(dir, 'empty')), false);
-  assert.deepEqual(readJson(path.join(dir, '.newzen', 'project.json')).filters, { include: ['/css/**', '/index.html'], exclude: [] });
+  assert.deepEqual(readJson(path.join(dir, '.newzen', 'project.json')).filters, { include: ['/css', '/index.html'], exclude: [] });
 });
 
 test('jobs: invalid requests are refused before anything is started or written', async (t) => {
