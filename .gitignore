@@ -1,0 +1,12 @@
+node_modules/
+# desktop app builds (electron-builder output)
+dist/
+*.log
+.env
+# local test output
+.tmp/
+# editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
