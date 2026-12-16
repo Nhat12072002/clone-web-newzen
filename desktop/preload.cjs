@@ -17,5 +17,7 @@ contextBridge.exposeInMainWorld(
     setProgress: (value) => ipcRenderer.send('newzen:progress', Number(value)),
     /** A system notification, shown only while the window is in the background. */
     notify: (title, body) => ipcRenderer.send('newzen:notify', { title: String(title ?? ''), body: String(body ?? '') }),
+    /** A newer version on GitHub (checked once per start): resolves with { version, url }, or null. */
+    getUpdate: () => ipcRenderer.invoke('newzen:get-update'),
   }),
 );
