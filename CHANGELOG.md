@@ -4,6 +4,10 @@ Mọi thay đổi đáng chú ý của NewZen Clone được ghi ở đây. Đ�
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-17
+
+Bản phát hành công khai đầu tiên.
+
 ### Thêm
 
 - Ứng dụng desktop cho Windows, xây trên Electron. Có bộ cài (NSIS) và bản portable, chạy trong một cửa sổ riêng, không cần Node.js hay cửa sổ dòng lệnh chạy kèm.
@@ -46,4 +50,5 @@ Mọi thay đổi đáng chú ý của NewZen Clone được ghi ở đây. Đ�
 
 Bản dòng lệnh dùng nội bộ, không phát hành: `newzen login`, `clone`, `pull`, `ls`, `whoami`, `logout` và chế độ hỏi-đáp.
 
-[Unreleased]: https://github.com/Nhat12072002/clone-web-newzen/commits/develop
+[Unreleased]: https://github.com/Nhat12072002/clone-web-newzen/compare/v1.1.0...develop
+[1.1.0]: https://github.com/Nhat12072002/clone-web-newzen/releases/tag/v1.1.0
