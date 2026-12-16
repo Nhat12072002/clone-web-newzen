@@ -3,7 +3,8 @@
 // It runs the same local server as `newzen ui` inside this process and shows it in a window of its
 // own, so nothing else has to be started or kept open. The window only ever shows that local page;
 // links to anything else open in the default browser. Through desktop/preload.cjs the page gets a
-// few native abilities: the system folder picker, taskbar progress and notifications.
+// few native abilities: the system folder picker, taskbar progress, notifications and whether a
+// newer version is out.
 import { app, BrowserWindow, Menu, Notification, clipboard, dialog, ipcMain, nativeTheme, net, screen, session, shell } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -17,6 +18,9 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PRODUCT = 'NewZen Clone';
 const APP_ID = 'io.github.nhat12072002.newzenclone';
 const REPO = 'Nhat12072002/clone-web-newzen';
+const LATEST_RELEASE = `https://github.com/${REPO}/releases/latest`;
+// The update check never starts sooner than this after the start, so it never slows the start down.
+const UPDATE_DELAY_MS = 4000;
 const ICON = path.join(HERE, 'icon.png');
 const BACKGROUND = '#050912';
 // The page's top bar doubles as the title bar: same colour and height as `.is-desktop .topbar`
@@ -26,6 +30,18 @@ const MIN_SIZE = { width: 940, height: 620 };
 const START = Date.now();
 // NEWZEN_DEBUG=1 prints the app's lifecycle with timings (run the .exe from a terminal to see it).
 const trace = process.env.NEWZEN_DEBUG ? (...args) => console.log(`[newzen +${Date.now() - START}ms]`, ...args) : () => {};
+
+// A rejection that nothing handles is logged and the app goes on: it must never become an uncaught
+// exception, whose error box would block this process (the download, the server and the page).
+process.on('unhandledRejection', (reason) => {
+  try {
+    console.error('[newzen] unhandled rejection:', reason instanceof Error ? reason.message : reason);
+    trace('unhandled rejection', reason instanceof Error ? reason.stack : reason);
+  } catch {
+    // Logging must not throw either (a value that cannot be turned into text): that would be the
+    // very uncaught exception this handler is here to prevent.
+  }
+});
 
 app.setName(PRODUCT);
 // Where the window's own data (size, position, browser cache) lives; NEWZEN_USER_DATA moves it.
@@ -41,6 +57,9 @@ function run() {
   let ui = null;
   let origin = null;
   let serverStopped = false;
+  let stopConfirmed = false; // the user chose "Dừng tải và thoát": closing goes ahead from now on
+  let asking = false; // the "Đang tải dở" prompt is open
+  let update = null; // this start's update check (see findUpdate)
   const notes = new Set(); // shown notifications, kept alive so their click handlers still run
 
   const isOurs = (url) => {
@@ -88,9 +107,16 @@ function run() {
   // Quitting stops the server first: a running download is cancelled and given a moment to record
   // what it already wrote (see close() in src/server.mjs), then the app quits for real.
   app.on('before-quit', (event) => {
-    trace('before-quit', { serverStopped });
+    trace('before-quit', { serverStopped, busy: ui?.busy });
     if (!ui || serverStopped) return;
     event.preventDefault();
+    // macOS: Cmd+Q, the app menu and the Dock quit without closing the window first. During a
+    // download the window's own close prompt decides instead (see askToStop).
+    if (ui.busy && !stopConfirmed && win && !win.isDestroyed()) {
+      if (asking) focusWindow();
+      else win.close();
+      return;
+    }
     ui.close('ứng dụng thoát');
   });
   app.on('will-quit', () => trace('will-quit'));
@@ -121,7 +147,6 @@ function run() {
     trace('server listening', port);
     registerIpc();
     win = createWindow(`${origin}/?k=${ui.key}`);
-    if (app.isPackaged && !process.env.NEWZEN_NO_UPDATE_CHECK) setTimeout(checkForUpdate, 5000);
   }
 
   function createWindow(url) {
@@ -153,9 +178,12 @@ function run() {
     window.once('ready-to-show', () => window.show());
     window.on('focus', () => window.flashFrame(false));
     window.on('close', (event) => {
-      trace('window close', { busy: ui?.busy });
-      if (ui?.busy && !serverStopped && !confirmStop(window)) {
+      trace('window close', { busy: ui?.busy, asking, stopConfirmed });
+      if (ui?.busy && !serverStopped && !stopConfirmed) {
+        // Ask first (once, however often closing is tried meanwhile); askToStop closes the window
+        // again if the user chooses to stop.
         event.preventDefault();
+        if (!asking) askToStop(window);
         return;
       }
       saveWindowState(window);
@@ -170,18 +198,34 @@ function run() {
     return window;
   }
 
-  function confirmStop(window) {
-    const choice = dialog.showMessageBoxSync(window, {
-      type: 'warning',
-      title: PRODUCT,
-      message: 'Đang tải dở một project',
-      detail: 'Thoát bây giờ sẽ dừng lượt tải. Phần đã tải vẫn được giữ — lần sau bấm “Cập nhật” để tải nốt.',
-      buttons: ['Dừng tải và thoát', 'Tiếp tục tải'],
-      defaultId: 1,
-      cancelId: 1,
-      noLink: true,
-    });
-    return choice === 0;
+  /**
+   * Asks whether to stop the running download and quit, and closes the window again if so. The
+   * prompt does not block this process: the download, the server and the page all run here and keep
+   * going while it is open.
+   */
+  async function askToStop(window) {
+    asking = true;
+    try {
+      focusWindow(); // a minimised window would hide its prompt
+      const { response } = await dialog.showMessageBox(window, {
+        type: 'warning',
+        title: PRODUCT,
+        message: 'Đang tải dở một project',
+        detail: 'Thoát bây giờ sẽ dừng lượt tải. Các file đã tải xong vẫn được giữ, lần sau có thể tải tiếp.',
+        buttons: ['Dừng tải và thoát', 'Tiếp tục tải'],
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true,
+      });
+      trace('stop prompt', { response });
+      if (response !== 0 || window.isDestroyed()) return;
+      stopConfirmed = true;
+      window.close();
+    } catch (err) {
+      trace('stop prompt failed', err?.stack ?? err);
+    } finally {
+      asking = false;
+    }
   }
 
   /** Every call from the page is checked: it must come from our own page in our own window. */
@@ -211,6 +255,9 @@ function run() {
       if (process.platform === 'win32') win.flashFrame(true);
       notify(String(message?.title ?? PRODUCT).slice(0, 120), String(message?.body ?? '').slice(0, 300), focusWindow);
     });
+
+    // The page asks once per load whether a newer version is out, and shows the notice itself.
+    ipcMain.handle('newzen:get-update', (event) => (fromUi(event) ? findUpdate() : null));
   }
 
   function notify(title, body, onClick) {
@@ -222,23 +269,44 @@ function run() {
     note.show();
   }
 
-  /** Tells the user, once per start, when GitHub has a newer release. Never downloads anything. */
+  /**
+   * Whether GitHub has a newer release: resolves with { version, url } or null, and never rejects.
+   * Checked at most once per start (every later ask gets the same answer), and never sooner than
+   * UPDATE_DELAY_MS after the start. Only looks; never downloads anything. Off when running from
+   * source and when NEWZEN_NO_UPDATE_CHECK is set; NEWZEN_FAKE_UPDATE=<version> pretends that version
+   * is out, without asking GitHub (for testing).
+   */
+  function findUpdate() {
+    update ??= checkForUpdate().then(
+      (found) => {
+        trace('update check', found);
+        return found;
+      },
+      (err) => {
+        trace('update check failed', err?.message ?? err);
+        return null;
+      },
+    );
+    return update;
+  }
+
   async function checkForUpdate() {
-    try {
-      const res = await net.fetch(`https://api.github.com/repos/${REPO}/releases/latest`, {
-        headers: { accept: 'application/vnd.github+json', 'user-agent': `newzen-clone/${app.getVersion()}` },
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (!res.ok) return;
-      const release = await res.json();
-      const latest = String(release?.tag_name ?? '').replace(/^v/i, '');
-      if (!isNewer(latest, app.getVersion())) return;
-      const page =
-        typeof release.html_url === 'string' && release.html_url.startsWith(`https://github.com/${REPO}/`)
-          ? release.html_url
-          : `https://github.com/${REPO}/releases/latest`;
-      notify(`Đã có ${PRODUCT} ${latest}`, 'Bấm để mở trang tải bản mới.', () => shell.openExternal(page));
-    } catch {}
+    const fake = process.env.NEWZEN_FAKE_UPDATE;
+    if (!fake && (process.env.NEWZEN_NO_UPDATE_CHECK || !app.isPackaged)) return null;
+    await new Promise((resolve) => setTimeout(resolve, START + UPDATE_DELAY_MS - Date.now()));
+    if (fake) {
+      const version = cleanVersion(fake);
+      return version ? { version, url: LATEST_RELEASE } : null;
+    }
+    const res = await net.fetch(`https://api.github.com/repos/${REPO}/releases/latest`, {
+      headers: { accept: 'application/vnd.github+json', 'user-agent': `newzen-clone/${app.getVersion()}` },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) return null;
+    const release = await res.json();
+    const version = cleanVersion(release?.tag_name);
+    if (!version || !isNewer(version, app.getVersion())) return null;
+    return { version, url: releasePage(release.html_url) };
   }
 
   function buildMenu() {
@@ -267,6 +335,21 @@ function lockDownSession() {
   const allowed = new Set(['clipboard-sanitized-write']);
   session.defaultSession.setPermissionRequestHandler((_contents, permission, callback) => callback(allowed.has(permission)));
   session.defaultSession.setPermissionCheckHandler((_contents, permission) => allowed.has(permission));
+}
+
+/** A release version (1.2.0, v1.2.0, 1.2.0-beta.1) without its "v", or null for anything else. */
+function cleanVersion(value) {
+  const version = String(value ?? '').trim().replace(/^v/i, '');
+  return /^\d{1,9}\.\d{1,9}(\.\d{1,9})?(-[0-9A-Za-z.-]{1,40})?$/.test(version) ? version : null;
+}
+
+/** The release's own page if it is one of this repository's pages, else the latest release's. */
+function releasePage(value) {
+  try {
+    const url = new URL(String(value));
+    if (url.href.startsWith(`https://github.com/${REPO}/`)) return url.href;
+  } catch {}
+  return LATEST_RELEASE;
 }
 
 function isNewer(candidate, current) {
