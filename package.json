@@ -1,0 +1,36 @@
+{
+  "name": "newzen-clone",
+  "version": "1.0.0",
+  "description": "Tải toàn bộ file/thư mục của một project NewZenSite (trang Developer → Files) về máy và kéo lại thay đổi khi cần.",
+  "author": {
+    "name": "Nhat12072002",
+    "url": "https://github.com/Nhat12072002"
+  },
+  "keywords": [
+    "newzensite",
+    "nuxt",
+    "clone",
+    "sync",
+    "cli"
+  ],
+  "homepage": "https://github.com/Nhat12072002/clone-web-newzen#readme",
+  "bugs": {
+    "url": "https://github.com/Nhat12072002/clone-web-newzen/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Nhat12072002/clone-web-newzen.git"
+  },
+  "type": "module",
+  "files": [
+    "src"
+  ],
+  "engines": {
+    "node": ">=18.17"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "private": true,
+  "license": "UNLICENSED"
+}
