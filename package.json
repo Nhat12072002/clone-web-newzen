@@ -1,7 +1,7 @@
 {
   "name": "newzen-clone",
   "version": "1.0.0",
-  "description": "Tải toàn bộ file/thư mục của một project NewZenSite (trang Developer → Files) về máy và kéo lại thay đổi khi cần.",
+  "description": "Tải toàn bộ file/thư mục của một project NewZenSite (trang Developer → Files) về máy và kéo lại thay đổi khi cần — giao diện web và dòng lệnh.",
   "author": {
     "name": "Nhat12072002",
     "url": "https://github.com/Nhat12072002"
@@ -27,12 +27,14 @@
   },
   "files": [
     "bin",
-    "src"
+    "src",
+    "ui"
   ],
   "engines": {
     "node": ">=18.17"
   },
   "scripts": {
+    "ui": "node bin/newzen.mjs ui",
     "newzen": "node bin/newzen.mjs",
     "test": "node --test"
   },

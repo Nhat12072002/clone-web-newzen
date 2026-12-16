@@ -21,6 +21,7 @@ export { describeProject };
 export const HELP = `${c.bold(`newzen-clone v${VERSION}`)} — tải toàn bộ file/folder của một project NewZenSite về máy
 
 ${c.bold('Cách dùng')}
+  newzen ui                         Mở giao diện trong cửa sổ trình duyệt (--background: không giữ terminal)
   newzen                            Chế độ hỏi-đáp trong terminal: nhập ID project rồi tải về
   newzen login                      Lấy phiên đăng nhập từ trình duyệt bạn đang dùng (Ctrl+A, Ctrl+C)
   newzen login --paste              Dán token vào terminal (không mở trình duyệt, không tự đọc clipboard)
@@ -44,9 +45,11 @@ ${c.bold('Tuỳ chọn')}
   -n, --dry-run        pull: chỉ báo sẽ thay đổi gì, không ghi file
   --no-git             clone: không tạo git repo và commit đầu tiên
   --commit             pull: commit đúng các file vừa kéo về (không đụng file bạn đang sửa)
-  --no-open            login: không tự mở trình duyệt
-  --browser <tên>      login --auto: chrome | edge | coccoc | đường dẫn file chạy
+  --no-open            login, ui: không tự mở trình duyệt
+  --browser <tên>      login --auto, ui: chrome | edge | coccoc | đường dẫn file chạy
   --fresh              login --auto: bỏ qua phiên cũ, đăng nhập lại
+  --port <số>          ui: cổng cố định (mặc định: tự chọn)
+  --background         ui: chạy nền rồi trả lại terminal; tự tắt khi đóng cửa sổ giao diện
   --token <token>      Dùng token này (hoặc đặt biến môi trường NEWZEN_TOKEN)
   --json               ls: in danh sách gốc dạng JSON
   --depth N            ls: chỉ mở cây tới độ sâu N
@@ -54,6 +57,7 @@ ${c.bold('Tuỳ chọn')}
   -v, --version        In phiên bản
 
 ${c.bold('Ví dụ')}
+  newzen ui
   newzen clone 1234
   newzen clone https://apps.newzensite.com/organization-12/projects/1234/files D:\\sites\\my-site --exclude "public/**"
   newzen pull D:\\sites\\my-site --dry-run`;
@@ -548,6 +552,11 @@ export async function cmdPull(dirArg, opts) {
   parseConcurrency(opts.concurrency);
   const api = await makeApi(opts);
   return pullProject({ api, dir, meta, opts });
+}
+
+export async function cmdUi(opts) {
+  const { startUi } = await import('./server.mjs');
+  return startUi({ open: !opts['no-open'], port: opts.port, browser: opts.browser, flagToken: opts.token, background: Boolean(opts.background) });
 }
 
 const stripQuotes = (text) => text.replace(/^["']+|["']+$/g, '').trim();
