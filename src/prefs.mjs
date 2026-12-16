@@ -1,5 +1,5 @@
 import fs from 'node:fs/promises';
-import { existsSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { settings } from './config.mjs';
@@ -31,9 +31,19 @@ const isDir = (dir) => {
   }
 };
 
-/** Where the interactive mode suggests putting new clones: the last folder used, else the Desktop. */
-export function defaultCloneRoot(prefs = {}) {
+/**
+ * Where new clones go unless the user picks a folder: the last folder used, else the Desktop (also
+ * one that OneDrive keeps, as Windows sets up by default), else the home folder. Never the current
+ * folder: the app's shortcut starts it in its install folder, which an update or an uninstall wipes.
+ * `home` and `env` are for the tests.
+ */
+export function defaultCloneRoot(prefs = {}, { home = os.homedir(), env = process.env } = {}) {
   if (typeof prefs.cloneRoot === 'string' && isDir(prefs.cloneRoot)) return prefs.cloneRoot;
-  const desktop = path.join(os.homedir(), 'Desktop');
-  return existsSync(desktop) ? desktop : process.cwd();
+  const oneDrives = [env.OneDrive, env.OneDriveConsumer, env.OneDriveCommercial].filter((dir) => typeof dir === 'string' && dir);
+  const desktops = [
+    path.join(home, 'Desktop'),
+    ...oneDrives.map((dir) => path.join(dir, 'Desktop')),
+    path.join(home, 'OneDrive', 'Desktop'),
+  ];
+  return desktops.find(isDir) ?? home;
 }
