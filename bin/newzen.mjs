@@ -25,6 +25,8 @@ const options = {
   paste: { type: 'boolean' },
   auto: { type: 'boolean' },
   'no-open': { type: 'boolean' },
+  background: { type: 'boolean' },
+  port: { type: 'string' },
   'allow-mass-delete': { type: 'boolean' },
   fresh: { type: 'boolean' },
   all: { type: 'boolean' },
@@ -66,6 +68,10 @@ async function main(argv) {
     if (args.length > n) throw new UsageError(`Thừa tham số: ${args.slice(n).join(' ')}\nXem hướng dẫn: newzen --help`);
   };
   switch (command) {
+    case 'ui':
+    case 'gui':
+      expectAtMost(0);
+      return commands.cmdUi(opts);
     case 'start':
     case 'i':
       expectAtMost(0);

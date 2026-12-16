@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="referrer" content="no-referrer" />
+    <title>NewZen Clone</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/app.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <div class="backdrop" aria-hidden="true">
+      <div class="backdrop-grid"></div>
+      <div class="backdrop-glow glow-a"></div>
+      <div class="backdrop-glow glow-b"></div>
+    </div>
+
+    <header class="topbar">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+          <defs>
+            <linearGradient id="brand-g" x1="2" y1="2" x2="30" y2="30" gradientUnits="userSpaceOnUse">
+              <stop offset="0" stop-color="#5eead4" />
+              <stop offset=".5" stop-color="#22d3ee" />
+              <stop offset="1" stop-color="#818cf8" />
+            </linearGradient>
+          </defs>
+          <rect x="1.5" y="1.5" width="29" height="29" rx="9" fill="#0b1324" stroke="url(#brand-g)" stroke-width="1.4" />
+          <path d="M10 22.5V9.5l12 13v-13" fill="none" stroke="url(#brand-g)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+        <span class="brand-name">NewZen <strong>Clone</strong></span>
+        <span class="badge" id="version"></span>
+      </div>
+      <div class="topbar-right">
+        <span class="conn" id="conn" data-state="connecting" role="status"><i></i><span id="conn-text">Đang kết nối</span></span>
+        <div class="account" id="account" hidden>
+          <button class="account-btn" id="account-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="account-menu">
+            <span class="avatar" id="avatar">?</span>
+            <span class="account-text">
+              <span class="account-name" id="account-name"></span>
+              <span class="account-sub" id="account-sub"></span>
+            </span>
+            <span class="account-caret" id="account-caret"></span>
+          </button>
+          <div class="menu" id="account-menu" role="menu" hidden>
+            <div class="menu-note" id="account-note"></div>
+            <button class="menu-item" id="logout-btn" type="button" role="menuitem"></button>
+            <button class="menu-item" id="quit-btn" type="button" role="menuitem"></button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <div class="scroller" id="scroller">
+    <main class="shell" id="shell">
+      <section class="view view-boot" id="view-boot" aria-busy="true">
+        <div class="boot-orb"></div>
+        <p>Đang khởi động…</p>
+      </section>
+
+      <section class="view view-fatal" id="view-fatal" hidden>
+        <div class="card fatal-card">
+          <div class="fatal-icon" id="fatal-icon"></div>
+          <h1 id="fatal-title">Không mở được giao diện</h1>
+          <p id="fatal-text"></p>
+        </div>
+      </section>
+
+      <section class="view view-login" id="view-login" hidden>
+        <div class="card login-card">
+          <div class="login-head">
+            <div class="login-icon" id="login-icon"></div>
+            <h1>Kết nối tài khoản NewZenSite</h1>
+            <p id="login-lead">Công cụ dùng phiên đăng nhập của bạn để đọc file project. Không cần nhập mật khẩu ở đây, không vướng captcha.</p>
+          </div>
+
+          <div class="tabs" role="tablist" aria-label="Cách đăng nhập">
+            <button class="tab" id="tab-copy" type="button" role="tab" aria-selected="true" aria-controls="panel-copy">
+              Từ trình duyệt đang dùng <span class="pill">Khuyên dùng</span>
+            </button>
+            <button class="tab" id="tab-auto" type="button" role="tab" aria-selected="false" aria-controls="panel-auto" tabindex="-1">Cửa sổ đăng nhập riêng</button>
+          </div>
+
+          <div class="tab-panel" id="panel-copy" role="tabpanel" aria-labelledby="tab-copy">
+            <ol class="steps">
+              <li>
+                <span class="step-n">1</span>
+                <div>
+                  <strong>Mở trang phiên đăng nhập</strong> trên trình duyệt bạn đã đăng nhập NewZenSite.
+                  <div class="step-actions">
+                    <button class="btn btn-primary" id="btn-watch" type="button"></button>
+                  </div>
+                </div>
+              </li>
+              <li>
+                <span class="step-n">2</span>
+                <div>Trên trang đó nhấn <kbd>Ctrl</kbd> + <kbd>A</kbd> rồi <kbd>Ctrl</kbd> + <kbd>C</kbd>. Công cụ tự nhận ngay từ clipboard.</div>
+              </li>
+              <li>
+                <span class="step-n">3</span>
+                <div>Trang chỉ hiện <code>{}</code>? Nghĩa là trình duyệt đó chưa đăng nhập: vào <a id="app-link" href="#" target="_blank" rel="noopener noreferrer">dashboard NewZenSite</a>, đăng nhập rồi tải lại trang phiên.</div>
+              </li>
+            </ol>
+            <div class="waiting" id="watch-status" hidden>
+              <span class="pulse"></span>
+              <span class="waiting-text" id="watch-text"></span>
+              <button class="btn btn-ghost btn-sm" id="btn-watch-cancel" type="button">Dừng</button>
+            </div>
+            <details class="paste">
+              <summary>Hoặc dán nội dung trang / token thủ công</summary>
+              <textarea id="paste-text" rows="4" spellcheck="false" placeholder='{"user":{"name":"…","token":"…"},"expires":"…"}'></textarea>
+              <button class="btn btn-secondary" id="btn-paste" type="button">Dùng nội dung này</button>
+            </details>
+          </div>
+
+          <div class="tab-panel" id="panel-auto" role="tabpanel" aria-labelledby="tab-auto" hidden>
+            <p class="muted">
+              Mở một cửa sổ Chrome/Edge/Cốc Cốc <strong>riêng của công cụ</strong>. Đăng nhập NewZenSite trong đó như bình thường (có captcha),
+              vào được dashboard rồi <strong>đóng cửa sổ đó</strong>. Những lần sau công cụ tự gia hạn phiên, không phải làm lại.
+            </p>
+            <label class="check"><input type="checkbox" id="auto-fresh" /><span>Đăng nhập lại từ đầu (bỏ phiên cũ của cửa sổ riêng)</span></label>
+            <div class="step-actions">
+              <button class="btn btn-primary" id="btn-auto" type="button"></button>
+            </div>
+            <div class="waiting" id="auto-status" hidden>
+              <span class="pulse"></span>
+              <span class="waiting-text" id="auto-text"></span>
+              <button class="btn btn-ghost btn-sm" id="btn-auto-cancel" type="button">Huỷ</button>
+            </div>
+          </div>
+
+          <p class="alert alert-bad" id="login-error" role="alert" hidden></p>
+          <p class="fineprint">Token chỉ lưu trên máy này (thư mục <code>.newzen-clone</code> trong thư mục người dùng) và chỉ được gửi tới API của NewZenSite.</p>
+        </div>
+      </section>
+
+      <section class="view view-main" id="view-main" hidden>
+        <div class="hero">
+          <p class="eyebrow"><span class="eyebrow-dot"></span>Chỉ đọc · không thay đổi gì trên web</p>
+          <h1>Tải project NewZenSite <span class="grad">về máy</span></h1>
+          <p class="lead">Nhập ID hoặc dán link project, xem trước cây thư mục, chọn nơi lưu rồi tải về. Lần sau chỉ cần bấm “Cập nhật” để kéo thay đổi mới.</p>
+        </div>
+
+        <div class="layout">
+          <div class="col-main">
+            <form class="card search-card" id="search-form" autocomplete="off" novalidate>
+              <label class="label" for="ref"><span class="step-dot">1</span> ID hoặc link project</label>
+              <div class="search-row">
+                <div class="input-wrap" id="ref-wrap">
+                  <span class="input-icon" id="ref-icon"></span>
+                  <input id="ref" name="ref" type="text" spellcheck="false" autocapitalize="off" placeholder="1234  hoặc  https://apps.newzensite.com/organization-…/projects/1234/files" />
+                  <kbd class="kbd-hint">Enter</kbd>
+                </div>
+                <button class="btn btn-primary btn-lg" type="submit" id="btn-preview"></button>
+              </div>
+              <p class="help">Mẹo: mở project trên dashboard, copy link trên thanh địa chỉ rồi dán vào đây — công cụ tự lấy ID.</p>
+            </form>
+
+            <div id="work-area" class="work-area"></div>
+          </div>
+
+          <aside class="col-side">
+            <section class="card side-card">
+              <header class="side-head">
+                <h2>Đã tải gần đây</h2>
+                <span class="count" id="recent-count"></span>
+              </header>
+              <ul class="recent-list" id="recent-list"></ul>
+              <div class="empty" id="recent-empty">
+                <div class="empty-art"></div>
+                <p>Chưa có project nào.<br />Project bạn tải sẽ hiện ở đây để cập nhật nhanh.</p>
+              </div>
+            </section>
+
+            <section class="card side-card tips-card">
+              <header class="side-head"><h2>Cách hoạt động</h2></header>
+              <ul class="tips">
+                <li><span class="tip-icon tip-a"></span><div><strong>Cập nhật thông minh.</strong> Chỉ file đổi trên web được kéo về; file bạn sửa ở máy luôn được giữ.</div></li>
+                <li><span class="tip-icon tip-b"></span><div><strong>Có git sẵn.</strong> Mỗi lần tải tạo một git repo và commit, xem thay đổi bằng <code>git diff</code>.</div></li>
+                <li><span class="tip-icon tip-c"></span><div><strong>Xung đột an toàn.</strong> Khi cả hai bên cùng sửa, bản web nằm ở <code>.newzen/conflicts/</code> để bạn tự gộp.</div></li>
+              </ul>
+            </section>
+          </aside>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span>NewZen Clone <span id="footer-version"></span></span>
+      <span class="footer-sep">·</span>
+      <span>Chạy trên máy bạn — chỉ máy này truy cập được giao diện</span>
+    </footer>
+    </div>
+
+    <dialog class="dialog" id="folder-dialog" aria-labelledby="fd-title">
+      <div class="dialog-inner">
+        <header class="dialog-head">
+          <div>
+            <h2 id="fd-title">Chọn nơi lưu project</h2>
+            <p class="muted" id="fd-sub">Project sẽ nằm trong một thư mục con mang tên project.</p>
+          </div>
+          <button class="icon-btn" id="fd-close" type="button" aria-label="Đóng"></button>
+        </header>
+        <div class="dialog-body">
+          <nav class="places" id="fd-places" aria-label="Vị trí nhanh"></nav>
+          <div class="browser">
+            <div class="crumbs" id="fd-crumbs"></div>
+            <ul class="folders" id="fd-list" role="listbox" aria-label="Thư mục con"></ul>
+          </div>
+        </div>
+        <footer class="dialog-foot">
+          <div class="newfolder">
+            <input id="fd-new" type="text" placeholder="Tên thư mục mới" spellcheck="false" />
+            <button class="btn btn-ghost btn-sm" id="fd-create" type="button"></button>
+          </div>
+          <span class="spacer"></span>
+          <button class="btn btn-ghost" id="fd-cancel" type="button">Huỷ</button>
+          <button class="btn btn-primary" id="fd-choose" type="button">Chọn thư mục này</button>
+        </footer>
+      </div>
+    </dialog>
+
+    <div class="overlay" id="gone" hidden>
+      <div class="card gone-card">
+        <div class="fatal-icon" id="gone-icon"></div>
+        <h2>Công cụ đã đóng</h2>
+        <p>NewZen Clone đã tắt (đóng giao diện là công cụ tự tắt). Mở lại ứng dụng <strong>NewZen Clone</strong>, file <strong>NewZen Clone.cmd</strong> hoặc lệnh <code>newzen ui</code> để tiếp tục.</p>
+      </div>
+    </div>
+
+    <div class="toasts" id="toasts" aria-live="polite"></div>
+  </body>
+</html>
