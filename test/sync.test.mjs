@@ -129,7 +129,7 @@ test('pull: empty remote list guard throws instead of deleting', async (t) => {
   const api = fakeContentApi({ content: {} });
   await assert.rejects(
     () => syncProject({ api, projectId: 1, dir, mode: 'pull', platform: LINUX, items: [] }),
-    /rỗng/,
+    (err) => err.code === 'EMPTY_LISTING' && /rỗng/.test(err.message),
   );
   assert.equal(diskOf(dir, 'a.txt').toString(), 'a'); // nothing deleted
 });
@@ -149,6 +149,7 @@ test('pull: mass-deletion guard keeps files when more than half vanish', async (
   const r = await syncProject({ api, projectId: 1, dir, mode: 'pull', platform: LINUX, items: items(...remaining) });
   assert.equal(r.deleted.length, 0);
   assert.ok(r.warnings.some((w) => /biến mất/.test(w)));
+  assert.equal(r.massDelete?.code, 'MASS_DELETE');
   assert.equal(diskOf(dir, 'f20.txt').toString(), 'v1'); // still there
   assert.ok('f20.txt' in readManifest(dir).files);
 });
