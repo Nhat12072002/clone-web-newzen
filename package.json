@@ -22,13 +22,18 @@
     "url": "git+https://github.com/Nhat12072002/clone-web-newzen.git"
   },
   "type": "module",
+  "bin": {
+    "newzen": "bin/newzen.mjs"
+  },
   "files": [
+    "bin",
     "src"
   ],
   "engines": {
     "node": ">=18.17"
   },
   "scripts": {
+    "newzen": "node bin/newzen.mjs",
     "test": "node --test"
   },
   "private": true,
