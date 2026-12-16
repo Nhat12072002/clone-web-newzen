@@ -8,11 +8,35 @@ const RETRY_STATUS = new Set([408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 
 const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
 const ENVELOPE_KEYS = new Set(['status', 'code', 'data', 'message', 'messages', 'errors', 'name', 'type']);
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const backoff = (attempt) => Math.min(8000, 500 * 2 ** attempt) + Math.floor(Math.random() * 250);
 const isJsonType = (contentType) => /\bjson\b/i.test(contentType || '');
 const timeoutError = (what) => Object.assign(new Error(`quá thời gian chờ ${what}`), { name: 'TimeoutError' });
 const abortedError = () => new ApiError('Đã huỷ', { code: 'ABORTED' });
+/** The UNAUTHORIZED message, ended by the hint the caller gave (none by default: each front end words its own). */
+const unauthorizedMessage = (hint) => ['Phiên đăng nhập đã hết hạn hoặc token sai (401).', hint].filter(Boolean).join(' ');
+
+/**
+ * Waits `ms` before a retry (Retry-After can ask for 30 s). When `signal` aborts, rejects at once
+ * with the ABORTED error instead of finishing the wait; either way no timer or listener is left.
+ */
+function sleep(ms, signal = null) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(abortedError());
+      return;
+    }
+    let timer = null;
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortedError());
+    };
+    timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 function shortUrl(url) {
   try {
@@ -112,7 +136,7 @@ export class NewzenApi {
     token,
     apiUrl = settings().apiUrl,
     onUnauthorized = null,
-    unauthorizedHint = 'Chạy lại: newzen login',
+    unauthorizedHint = '',
     retries = 3,
     timeoutMs = 60_000,
     idleMs = 60_000,
@@ -198,9 +222,15 @@ export class NewzenApi {
     let attempt = 0;
     let refreshed = false;
     const retryWait = async (ms) => {
-      await sleep(ms);
+      await sleep(ms, signal);
       if (signal?.aborted) throw abortedError();
       attempt += 1;
+    };
+    /** HTTP 401 and a 200 envelope with code 401 alike: one token refresh per request, then one retry. */
+    const refreshOnce = async (usedToken) => {
+      if (!auth || refreshed) return false;
+      refreshed = true;
+      return this.refreshToken(usedToken);
     };
     for (;;) {
       if (signal?.aborted) throw abortedError();
@@ -222,11 +252,8 @@ export class NewzenApi {
       try {
         if (res.status === 401 && auth) {
           await res.body?.cancel().catch(() => {});
-          if (!refreshed) {
-            refreshed = true;
-            if (await this.refreshToken(usedToken)) continue;
-          }
-          throw new ApiError(`Phiên đăng nhập đã hết hạn hoặc token sai (401). ${this.unauthorizedHint}`, {
+          if (await refreshOnce(usedToken)) continue;
+          throw new ApiError(unauthorizedMessage(this.unauthorizedHint), {
             status: 401,
             url,
             code: 'UNAUTHORIZED',
@@ -236,6 +263,9 @@ export class NewzenApi {
         if (RETRY_STATUS.has(res.status) && attempt < this.retries) {
           const retryAfter = Number(res.headers.get('retry-after'));
           await res.body?.cancel().catch(() => {});
+          // Nothing is in flight while waiting, and the wait listens to `signal` itself. Keeping the link too would
+          // put 12 listeners on the signal 6 downloads share, past the limit of 10 that Node 18 warns about.
+          done();
           await retryWait(Number.isFinite(retryAfter) && retryAfter > 0 ? Math.min(retryAfter * 1000, 30_000) : backoff(attempt));
           continue;
         }
@@ -247,6 +277,7 @@ export class NewzenApi {
           const reason = controller.signal.reason ?? err;
           if (reason instanceof ApiError) throw reason;
           if (attempt < this.retries) {
+            done();
             await retryWait(backoff(attempt));
             continue;
           }
@@ -271,10 +302,9 @@ export class NewzenApi {
         }
         if (json && typeof json === 'object' && json.status === false) {
           const unauthorized = Number(json.code) === 401;
+          if (unauthorized && (await refreshOnce(usedToken))) continue;
           throw new ApiError(
-            unauthorized
-              ? `Phiên đăng nhập đã hết hạn hoặc token sai (401). ${this.unauthorizedHint}`
-              : envelopeMessage(json) || `API báo lỗi (${shortUrl(url)})`,
+            unauthorized ? unauthorizedMessage(this.unauthorizedHint) : envelopeMessage(json) || `API báo lỗi (${shortUrl(url)})`,
             { status: res.status, url, body: json, code: unauthorized ? 'UNAUTHORIZED' : 'API' },
           );
         }
@@ -307,11 +337,15 @@ export class NewzenApi {
     const first = await this.request(this.url(endpoint, { id: 10, project_id: projectId }), { signal });
     let items = extractList(first);
     if (!items) {
+      // The body is logged with --debug. The message does not say so, as the page shows it too:
+      // `bodyLogged` lets the command line add its own hint about --debug.
       log.debug('Unexpected listing body:', JSON.stringify(first).slice(0, 500));
-      throw new ApiError('Không đọc được danh sách file (phản hồi có định dạng lạ). Chạy lại với --debug để xem.', {
+      const err = new ApiError('Không đọc được danh sách file (phản hồi có định dạng lạ).', {
         body: first,
         code: 'BAD_RESPONSE',
       });
+      err.bodyLogged = true;
+      throw err;
     }
     const pages = pageCount(first);
     const seen = new Set(items.map((item) => item?.path));
