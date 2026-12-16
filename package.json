@@ -1,7 +1,7 @@
 {
   "name": "newzen-clone",
   "productName": "NewZen Clone",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Tải toàn bộ file/thư mục của một project NewZenSite (trang Developer → Files) về máy và kéo lại thay đổi khi cần — ứng dụng desktop, giao diện web và dòng lệnh.",
   "author": {
     "name": "Nhat12072002",
